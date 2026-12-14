@@ -1796,6 +1796,35 @@ describe('run engine', () => {
       expect(h.db.get<{ status: string }>('SELECT status FROM tickets WHERE id = ?', [ticketId])!.status).toBe('blocked');
     });
 
+    // VS-1003: a capacity/bid failure is retryable, and the scheduled retry leaves an attempt entry on
+    // the failed run's transcript so a later investigation can see it happened.
+    it('classifies a provider capacity failure as retryable and records one attempt entry (VS-1003)', async () => {
+      const ticketId = seedTicket(h, { status: 'in_progress' });
+      const workerId = h.addWorker(ticketId, { runtimeId: 'fake', worktreePath: null });
+      runtime.queue.push({ error: { code: 'provider_capacity', family: 'transient_upstream', message: 'no provider is available to serve this request under its price cap' } } as never);
+      h.services.wake!.enqueue(workerId, { source: 'ticket_assigned', reason: 'TST-1: Add a README badge' });
+      const run = await runOnce();
+      await tick();
+
+      expect(run.status).toBe('failed');
+      expect(run.errorCode).toBe('provider_capacity');
+      expect(run.retryOfRunId).toBeNull();
+      expect(h.db.get<{ scheduledRetryAt: string | null }>('SELECT scheduled_retry_at FROM runs WHERE id = ?', [run.id])!.scheduledRetryAt).toBeTruthy();
+      expect(h.db.get<{ n: number }>("SELECT COUNT(*) n FROM wakeups WHERE agent_id = ? AND source = 'retry'", [workerId])!.n).toBe(1);
+
+      const entries = h.db.all<{ payload: string }>("SELECT payload_json AS payload FROM run_events WHERE run_id = ? AND type = 'supervisor.action'", [run.id]).map((r) => JSON.parse(r.payload));
+      const retry = entries.filter((e) => e.action === 'retry_scheduled');
+      expect(retry).toHaveLength(1);
+      expect(retry[0]).toMatchObject({ attempt: 1, delayMs: 30_000, code: 'provider_capacity' });
+    });
+
+    it('records no attempt entry for a non-retryable failure (VS-1003)', async () => {
+      const { ticketId } = await failOnce({ error: { code: 'invalid_request', family: 'tooling', message: 'Unknown parameter: seed' } });
+      expect(openFor(ticketId)[0]!.kind).toBe('retry_approval');
+      const anyRetry = h.db.all("SELECT 1 FROM run_events WHERE type = 'supervisor.action' AND payload_json LIKE '%retry_scheduled%'");
+      expect(anyRetry).toHaveLength(0);
+    });
+
     // A usage limit never enters the ladder (ADR 0010): the runtime has already said the window is
     // exhausted, so three more attempts are guaranteed waste.
     it('parks a usage limit on its first failure, scheduling nothing at all', async () => {

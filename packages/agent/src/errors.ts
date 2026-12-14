@@ -60,6 +60,15 @@ export function parseErrorBody(body: string): ParsedBody {
 }
 
 const QUOTA = /insufficient[_ ](quota|balance|funds|credit)|billing|quota|out of credits|credit balance/;
+/**
+ * VS-1003: a provider capacity/bid failure — "no provider under the bid" (OpenRouter's
+ * `price_cap_unmet` / `no_provider_under_bid`) and the capacity family around it. A momentary
+ * routing/price condition, so it is transient and retryable. Deliberately specific: no bare
+ * `capacity` and no generic "no providers available/found" (a permanent error also carries those,
+ * e.g. "No providers found for unknown model"), and it is checked only after explicit quota, auth,
+ * model and request signals, so those keep their family.
+ */
+const CAPACITY = /price_cap_unmet|no_provider_under_bid|provider_capacity|insufficient capacity|capacity (?:exceeded|unavailable|limit)|over capacity|no providers? under (?:the )?bid/;
 const GATEWAY_EXHAUSTED = /routes failed after \d+ attempts?/i;
 const CONTEXT_OVERFLOW = /context[_ ]length|context window|maximum context|maximum.*length|too many tokens|token limit|prompt is too long|reduce the length/;
 const MODEL_MISSING = /model.*(not found|not exist|not a valid|not listed|unknown)|unknown model|invalid model|no such model/;
@@ -93,6 +102,10 @@ export function classifyHttp(status: number, body: string, retryAfterMs?: number
   if (parsed.code && ZAI_CODES[parsed.code]) return { code: ZAI_CODES[parsed.code]!, family: 'tooling', ...base };
   if (status === 400 && (CONTEXT_OVERFLOW.test(lower) || parsed.code === 'context_length_exceeded')) return { code: 'context_overflow', family: 'resource', ...base };
   if (status === 404 || (status === 400 && MODEL_MISSING.test(lower))) return { code: 'model_not_found', family: 'tooling', ...base };
+  // VS-1003: a capacity/bid failure is retryable, checked only after explicit quota, auth, model and
+  // request signals so a permanent "unknown model" / bad-parameter error is never read as capacity.
+  // 402 stays quota: it is a payment failure whatever word follows it.
+  if (status !== 402 && CAPACITY.test(lower)) return { code: 'provider_capacity', family: 'transient_upstream', ...base, ...withRetry };
   if (status === 400 || status === 422) {
     const hint = UNKNOWN_PARAM.test(lower) ? ' Set the matching compat flag or omitParams entry on the provider.' : '';
     return { code: 'invalid_request', family: 'tooling', ...base, message: `${message}${hint}` };
@@ -104,11 +117,14 @@ export function classifyHttp(status: number, body: string, retryAfterMs?: number
 export function classifyStreamError(e: { message: string; code?: string; type?: string }): AgentError {
   if (e.code && /^\d{3}$/.test(e.code)) return classifyHttp(Number(e.code), JSON.stringify({ error: { message: e.message, ...(e.type ? { type: e.type } : {}) } }));
   const s = `${e.message} ${e.code ?? ''} ${e.type ?? ''}`.toLowerCase();
+  // VS-1003: explicit quota, auth and context signals win; capacity is checked only after them so a
+  // permanent message that merely says "no provider" is not read as a retryable capacity failure.
   if (QUOTA.test(s)) return { code: 'quota_exhausted', family: 'provider_quota', message: e.message };
-  if (GATEWAY_EXHAUSTED.test(s)) return { code: 'gateway_routes_failed', family: 'transient_upstream', message: e.message, maxRetries: 1 };
   if (CONTEXT_OVERFLOW.test(s)) return { code: 'context_overflow', family: 'resource', message: e.message };
-  if (/rate.?limit|overload|timeout|unavailable|server_error|temporar|try again|internal/.test(s)) return { code: 'upstream_error', family: 'transient_upstream', message: e.message };
   if (/auth|api key|unauthor/.test(s)) return { code: 'auth_failed', family: 'auth', message: e.message };
+  if (CAPACITY.test(s)) return { code: 'provider_capacity', family: 'transient_upstream', message: e.message };
+  if (GATEWAY_EXHAUSTED.test(s)) return { code: 'gateway_routes_failed', family: 'transient_upstream', message: e.message, maxRetries: 1 };
+  if (/rate.?limit|overload|timeout|unavailable|server_error|temporar|try again|internal/.test(s)) return { code: 'upstream_error', family: 'transient_upstream', message: e.message };
   return { code: 'provider_error', family: 'unknown', message: e.message };
 }
 

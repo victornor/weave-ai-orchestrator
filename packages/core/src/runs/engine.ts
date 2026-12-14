@@ -1399,6 +1399,10 @@ function finalize(ctx: WorkspaceContext, deps: () => CoreServices, sessions: Ses
       const delay = RETRY_BACKOFF_MS[attempt]!;
       const notBefore = new Date(Date.now() + delay).toISOString();
       ctx.db.update('runs', runId, { scheduledRetryAt: notBefore });
+      // VS-1003: make the retry visible in the failed run's transcript, so a later investigation sees
+      // that the turn was retried rather than silently lost. A `supervisor.action` renders as a status
+      // line; nothing about the ladder's timing, cap or exhaustion changes.
+      f.record('supervisor.action', { action: 'retry_scheduled', attempt: attempt + 1, delayMs: delay, code: errorCode ?? errorFamily }, 'system', 'warn');
       try {
         // VS-596: a retry wake is a fresh wake with no human message of its own, so carry the thread
         // and waking message(s) forward — otherwise a session's retried turn could not deliver its answer.

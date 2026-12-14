@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-14
+goal: A provider bid failure (price_cap_unmet / no_provider_under_bid) is
+  classified unknown, so the turn dies instead of retrying

@@ -19,6 +19,8 @@ const CLAUDE_USAGE_LIMIT_CAPTURE = fixture('vs-251-claude-usage-limit-reached.tx
 
 // The recorded error payload of the six dropped turns (VS-959).
 const VS959_CAPTURE = fixture('vs-959-claude-stream-ended.txt');
+// The recorded provider bid-failure payload of the four turns that died instead of retrying (VS-1003).
+const VS1003_CAPTURE = fixture('vs-1003-provider-bid-unmet.txt');
 
 const ECHO_SCRIPT = "process.stdin.setEncoding('utf8'); process.stdin.on('data', c => process.stdout.write(c.split('\\n').filter(Boolean).map(l => 'echo:' + l + '\\n').join(''))); process.stdin.on('end', () => process.exit(0));";
 
@@ -166,6 +168,56 @@ describe('classifyError', () => {
 
   it('leaves an unrecognised failure unknown, so it is not retried (VS-959)', () => {
     expect(classifyError(1, 'segmentation fault in plugin')?.family).toBe('unknown');
+  });
+
+  it('classifies the recorded provider bid failure as a retryable transient failure, at any exit code (VS-1003)', () => {
+    // The real payload from the four recorded runs (2026-12-13/14), not a paraphrase.
+    expect(classifyError(1, VS1003_CAPTURE)).toMatchObject({ code: 'provider_capacity', family: 'transient_upstream' });
+    expect(classifyError(1, VS1003_CAPTURE)?.message).toBe(VS1003_CAPTURE);
+    // The claude path: the process exited 0 but the CLI reported the error.
+    expect(classifyError(0, VS1003_CAPTURE)).toMatchObject({ code: 'provider_capacity', family: 'transient_upstream' });
+    expect(classifyError(null, VS1003_CAPTURE)).toMatchObject({ code: 'provider_capacity', family: 'transient_upstream' });
+  });
+
+  it.each([
+    'no provider under the bid',
+    'no providers under the bid',
+    'insufficient capacity right now',
+    'capacity exceeded for this model',
+    'over capacity, please retry',
+    'provider_capacity',
+  ])('classifies the capacity/bid family as provider_capacity, not provider_quota (VS-1003): %s', (text) => {
+    expect(classifyError(1, text)).toMatchObject({ code: 'provider_capacity', family: 'transient_upstream' });
+  });
+
+  it('keeps an explicit model/request signal out of the capacity family (VS-1003)', () => {
+    // A 404 permanent error must not be retried just because it says "no providers found".
+    expect(classifyError(1, 'No providers found for unknown model')?.family).not.toBe('transient_upstream');
+    expect(classifyError(1, 'No providers available for unknown model')?.family).not.toBe('transient_upstream');
+    expect(classifyError(1, "Unknown parameter: 'seed'")?.family).toBe('unknown');
+    expect(classifyError(1, 'The model `gpt-x` does not exist')?.family).toBe('unknown');
+  });
+
+  it('lets a quota or auth signal win over a capacity phrase (VS-1003)', () => {
+    expect(classifyError(1, 'insufficient credit balance, no providers available')?.family).toBe('provider_quota');
+    expect(classifyError(1, 'billing problem: account suspended')?.family).toBe('provider_quota');
+    expect(classifyError(1, 'you are out of credits')?.family).toBe('provider_quota');
+    expect(classifyError(1, 'your spending cap was reached')?.family).toBe('provider_quota');
+    expect(classifyError(1, 'HTTP 429 rate limited, over capacity')?.family).toBe('provider_quota');
+    expect(classifyError(1, 'usage limit reached')?.family).toBe('provider_quota');
+    expect(classifyError(1, 'failed to authenticate while routing')?.family).toBe('auth');
+  });
+
+  it('limits the clean-exit exception to a capacity failure (VS-1003)', () => {
+    // Unchanged: a clean exit whose text is unrecognised is not a failure at all.
+    expect(classifyError(0, 'some benign shutdown note')).toBeUndefined();
+    // The old network / quota / auth patterns must not turn an exit-0 turn into a retryable failure.
+    expect(classifyError(0, 'Unknown parameter: network')).toBeUndefined();
+    expect(classifyError(0, 'quota note in the summary')).toBeUndefined();
+    expect(classifyError(0, 'failed to authenticate')).toBeUndefined();
+    expect(classifyError(0, 'The model `gpt-x` does not exist')).toBeUndefined();
+    // Only the recorded bid case is classified at exit 0.
+    expect(classifyError(0, VS1003_CAPTURE)).toMatchObject({ code: 'provider_capacity', family: 'transient_upstream' });
   });
 });
 

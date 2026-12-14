@@ -292,5 +292,25 @@
    "code": "upstream_error",
    "family": "transient_upstream"
   }
+ },
+ {
+  "name": "openrouter: provider bid failure (price_cap_unmet / no_provider_under_bid) (VS-1003)",
+  "source": "recorded in four turns on 2026-12-13/14",
+  "status": 400,
+  "body": "{\"message\":\"The model provider could not process this request. Check the request, then try again or use another model.\",\"type\":\"price_cap_unmet\",\"code\":\"no_provider_under_bid\"}",
+  "expect": {
+   "code": "provider_capacity",
+   "family": "transient_upstream"
+  }
+ },
+ {
+  "name": "capacity wording with no quota signal (VS-1003)",
+  "source": "hand-written variant",
+  "status": 503,
+  "body": "{\"error\":{\"message\":\"insufficient capacity for this model\"}}",
+  "expect": {
+   "code": "provider_capacity",
+   "family": "transient_upstream"
+  }
  }
 ]

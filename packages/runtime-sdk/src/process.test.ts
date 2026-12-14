@@ -19,6 +19,8 @@ const CLAUDE_USAGE_LIMIT_CAPTURE = fixture('vs-251-claude-usage-limit-reached.tx
 
 // The recorded error payload of the six dropped turns (VS-959).
 const VS959_CAPTURE = fixture('vs-959-claude-stream-ended.txt');
+// The recorded provider bid-failure payload of the four turns that died instead of retrying (VS-1003).
+const VS1003_CAPTURE = fixture('vs-1003-provider-bid-unmet.txt');
 
 const ECHO_SCRIPT = "process.stdin.setEncoding('utf8'); process.stdin.on('data', c => process.stdout.write(c.split('\\n').filter(Boolean).map(l => 'echo:' + l + '\\n').join(''))); process.stdin.on('end', () => process.exit(0));";
 
@@ -166,6 +168,44 @@ describe('classifyError', () => {
 
   it('leaves an unrecognised failure unknown, so it is not retried (VS-959)', () => {
     expect(classifyError(1, 'segmentation fault in plugin')?.family).toBe('unknown');
+  });
+
+  it('classifies the recorded provider bid failure as a retryable transient failure, at any exit code (VS-1003)', () => {
+    // The real payload from the four recorded runs (2026-12-13/14), not a paraphrase.
+    expect(classifyError(1, VS1003_CAPTURE)).toMatchObject({ code: 'provider_capacity', family: 'transient_upstream' });
+    expect(classifyError(1, VS1003_CAPTURE)?.message).toBe(VS1003_CAPTURE);
+    // The claude path: the process exited 0 but the CLI reported the error.
+    expect(classifyError(0, VS1003_CAPTURE)).toMatchObject({ code: 'provider_capacity', family: 'transient_upstream' });
+    expect(classifyError(null, VS1003_CAPTURE)).toMatchObject({ code: 'provider_capacity', family: 'transient_upstream' });
+  });
+
+  it.each([
+    'No provider available for this request',
+    'no providers found matching the price cap',
+    'insufficient capacity right now',
+    'capacity exceeded for this model',
+    'over capacity, please retry',
+    'provider_capacity',
+  ])('classifies the capacity family as provider_capacity, not provider_quota (VS-1003): %s', (text) => {
+    expect(classifyError(1, text)).toMatchObject({ code: 'provider_capacity', family: 'transient_upstream' });
+  });
+
+  it('keeps a genuine quota/billing message as provider_quota now that capacity is its own family (VS-1003)', () => {
+    expect(classifyError(1, 'insufficient credit balance')?.family).toBe('provider_quota');
+    expect(classifyError(1, 'billing problem: account suspended')?.family).toBe('provider_quota');
+    expect(classifyError(1, 'you are out of credits')?.family).toBe('provider_quota');
+    expect(classifyError(1, 'your spending cap was reached')?.family).toBe('provider_quota');
+    expect(classifyError(1, 'HTTP 429 rate limited')?.family).toBe('provider_quota');
+    expect(classifyError(1, 'usage limit reached')?.family).toBe('provider_quota');
+  });
+
+  it('keeps a non-retryable provider failure unretried (VS-1003)', () => {
+    expect(classifyError(1, "Unknown parameter: 'seed'")?.family).toBe('unknown');
+    expect(classifyError(1, 'The model `gpt-x` does not exist')?.family).toBe('unknown');
+  });
+
+  it('still returns undefined for a clean exit with unrecognised text (VS-1003)', () => {
+    expect(classifyError(0, 'some benign shutdown note')).toBeUndefined();
   });
 });
 

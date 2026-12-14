@@ -135,20 +135,30 @@ export function spawnLines(opts: SpawnOpts): SpawnHandle {
 }
 
 export function classifyError(exitCode: number | null, stderr: string): { code: string; family: RunErrorFamily; message: string } | undefined {
-  if (exitCode === 0) return undefined;
   const s = stderr.toLowerCase();
-  if (/rate.?limit|429|overloaded|quota|capacity|usage limit|limit reached|resets? (at|in) |out of credits|insufficient credit|spending cap|billing|out of usage/.test(s)) {
+  // VS-1003: a provider capacity/bid failure — "no provider under the bid" (OpenRouter's
+  // price_cap_unmet / no_provider_under_bid) and the capacity family around it — is a momentary
+  // routing/price condition, retried every time it was seen. Matched ahead of quota (the bare
+  // `capacity` token is gone from that pattern) so a real capacity message is not read as a quota
+  // one, while a genuine quota/billing/login message still contains none of these and keeps its own
+  // family. The text is checked even when the process exited 0 but the CLI reported an error, which
+  // is the path that produced the recorded `runtime_error` / `unknown`.
+  if (/price_cap_unmet|no_provider_under_bid|provider_capacity|insufficient capacity|capacity (?:exceeded|unavailable|limit)|over capacity|no providers? (?:available|found|under (?:the )?bid)/.test(s)) {
+    return { code: 'provider_capacity', family: 'transient_upstream', message: truncate(stderr.trim() || 'no provider is available to serve this request under its price cap', 4000) };
+  }
+  if (/rate.?limit|429|overloaded|quota|usage limit|limit reached|resets? (at|in) |out of credits|insufficient credit|spending cap|billing|out of usage/.test(s)) {
     const canned = 'provider rate limited, usage limit or quota exceeded';
     return { code: 'provider_quota', family: 'provider_quota', message: truncate(stderr.trim() || canned, 4000) };
   }
   if (/enotfound|econnreset|etimedout|502|503|504|network/.test(s)) return { code: 'transient_upstream', family: 'transient_upstream', message: 'transient upstream failure' };
   if (/unauthori[sz]ed|401|invalid api key|not logged in|login required|authentication|oauth session expired|could not be refreshed|failed to authenticate/.test(s)) return { code: 'auth', family: 'auth', message: 'runtime authentication failed' };
   // VS-959: a response stream that ended before it completed. Matched on the shape (a stream, connection
-  // or response that ended, closed or was cut before completion), not one provider's sentence.
+  // or response that ended, closed or was terminated before completion), not one provider's sentence.
   if (/(stream|connection|response)\b[^\n]{0,40}\b(ended|closed|terminated|dropped|cut off|interrupted|disconnected)\b[^\n]{0,40}\b(before|prematurely|unexpectedly)|premature close|incomplete chunked|terminated unexpectedly/.test(s)) {
     return { code: 'stream_ended', family: 'transient_upstream', message: truncate(stderr.trim() || 'the response stream ended before completion', 4000) };
   }
   if (/enoent|command not found|no such file/.test(s)) return { code: 'tooling', family: 'tooling', message: 'runtime binary or dependency missing' };
+  if (exitCode === 0) return undefined;
   return { code: `exit_${exitCode ?? 'signal'}`, family: 'unknown', message: truncate(stderr.trim().split('\n').pop() || `exit ${exitCode}`, 4000) };
 }
 import type { RunErrorFamily } from '@weave-ai/shared';

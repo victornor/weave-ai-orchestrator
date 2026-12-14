@@ -69,6 +69,13 @@ describe('errors that arrive inside a 200 stream', () => {
     expect(classifyStreamError({ message: 'context length exceeded' })).toMatchObject({ family: 'resource' });
     expect(classifyStreamError({ message: 'mystery' })).toMatchObject({ code: 'provider_error', family: 'unknown' });
   });
+
+  it('classifies a provider bid failure inside a stream as retryable, ahead of quota (VS-1003)', () => {
+    expect(classifyStreamError({ message: 'The model provider could not process this request. Check the request, then try again or use another model.', type: 'price_cap_unmet', code: 'no_provider_under_bid' })).toMatchObject({ code: 'provider_capacity', family: 'transient_upstream' });
+    expect(classifyStreamError({ message: 'insufficient capacity right now' })).toMatchObject({ code: 'provider_capacity', family: 'transient_upstream' });
+    // A genuine quota message keeps its family even though it also carries no capacity signal.
+    expect(classifyStreamError({ message: 'Insufficient Balance' })).toMatchObject({ code: 'quota_exhausted', family: 'provider_quota' });
+  });
 });
 
 describe('refusals and network failures', () => {

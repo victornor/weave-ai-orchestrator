@@ -60,6 +60,13 @@ export function parseErrorBody(body: string): ParsedBody {
 }
 
 const QUOTA = /insufficient[_ ](quota|balance|funds|credit)|billing|quota|out of credits|credit balance/;
+/**
+ * VS-1003: a provider capacity/bid failure — "no provider under the bid" (OpenRouter's
+ * `price_cap_unmet` / `no_provider_under_bid`) and the capacity family around it. A momentary
+ * routing/price condition, so it is transient and retryable. Specific enough not to contain any
+ * `QUOTA` signal, so a genuine credit/quota/billing message keeps its family.
+ */
+const CAPACITY = /price_cap_unmet|no_provider_under_bid|provider_capacity|insufficient capacity|capacity (?:exceeded|unavailable|limit)|over capacity|no providers? (?:available|found|under (?:the )?bid)/;
 const GATEWAY_EXHAUSTED = /routes failed after \d+ attempts?/i;
 const CONTEXT_OVERFLOW = /context[_ ]length|context window|maximum context|maximum.*length|too many tokens|token limit|prompt is too long|reduce the length/;
 const MODEL_MISSING = /model.*(not found|not exist|not a valid|not listed|unknown)|unknown model|invalid model|no such model/;
@@ -85,6 +92,9 @@ export function classifyHttp(status: number, body: string, retryAfterMs?: number
   const message = full.length > PLAIN_KEEP ? `${full.slice(0, PLAIN_KEEP)}…` : full;
   const lower = `${full} ${parsed.code ?? ''} ${parsed.type ?? ''}`.toLowerCase();
   const base = { message, status };
+  // VS-1003: a capacity/bid failure is retryable, and checked before quota so a capacity message is
+  // not read as one (402 stays quota: it is a payment failure whatever word follows it).
+  if (status !== 402 && CAPACITY.test(lower)) return { code: 'provider_capacity', family: 'transient_upstream', ...base, ...withRetry };
   if (status === 402 || (QUOTA.test(lower) && (status === 429 || status === 403))) return { code: 'quota_exhausted', family: 'provider_quota', ...base, ...withRetry };
   if (status === 401 || status === 403) return { code: 'auth_failed', family: 'auth', ...base };
   if (GATEWAY_EXHAUSTED.test(message) && (status >= 500 || status === 400)) return { code: 'gateway_routes_failed', family: 'transient_upstream', ...base, maxRetries: 1, ...withRetry };
@@ -104,6 +114,8 @@ export function classifyHttp(status: number, body: string, retryAfterMs?: number
 export function classifyStreamError(e: { message: string; code?: string; type?: string }): AgentError {
   if (e.code && /^\d{3}$/.test(e.code)) return classifyHttp(Number(e.code), JSON.stringify({ error: { message: e.message, ...(e.type ? { type: e.type } : {}) } }));
   const s = `${e.message} ${e.code ?? ''} ${e.type ?? ''}`.toLowerCase();
+  // VS-1003: checked before quota, as in classifyHttp, so a capacity/bid message is retryable.
+  if (CAPACITY.test(s)) return { code: 'provider_capacity', family: 'transient_upstream', message: e.message };
   if (QUOTA.test(s)) return { code: 'quota_exhausted', family: 'provider_quota', message: e.message };
   if (GATEWAY_EXHAUSTED.test(s)) return { code: 'gateway_routes_failed', family: 'transient_upstream', message: e.message, maxRetries: 1 };
   if (CONTEXT_OVERFLOW.test(s)) return { code: 'context_overflow', family: 'resource', message: e.message };

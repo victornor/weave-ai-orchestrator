@@ -304,9 +304,29 @@
   }
  },
  {
-  "name": "capacity wording with no quota signal (VS-1003)",
-  "source": "hand-written variant",
-  "status": 503,
+  "name": "404 no providers found for unknown model (VS-1003)",
+  "source": "hand-written permanent-error regression",
+  "status": 404,
+  "body": "{\"error\":{\"message\":\"No providers found for unknown model\",\"type\":\"invalid_request_error\",\"code\":\"model_not_found\"}}",
+  "expect": {
+   "code": "model_not_found",
+   "family": "tooling"
+  }
+ },
+ {
+  "name": "400 no providers available for unknown model (VS-1003)",
+  "source": "hand-written permanent-error regression",
+  "status": 400,
+  "body": "{\"error\":{\"message\":\"No providers available for unknown model\"}}",
+  "expect": {
+   "code": "model_not_found",
+   "family": "tooling"
+  }
+ },
+ {
+  "name": "400 insufficient capacity (VS-1003)",
+  "source": "hand-written capacity variant",
+  "status": 400,
   "body": "{\"error\":{\"message\":\"insufficient capacity for this model\"}}",
   "expect": {
    "code": "provider_capacity",

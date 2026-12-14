@@ -134,31 +134,39 @@ export function spawnLines(opts: SpawnOpts): SpawnHandle {
   };
 }
 
+/** VS-1003: a provider capacity/bid failure — "no provider under the bid" (OpenRouter's
+ * `price_cap_unmet` / `no_provider_under_bid`) and the capacity family around it. Deliberately
+ * specific: no bare `capacity` and no generic "no providers available/found", which a permanent
+ * model or request error also carries (e.g. "No providers found for unknown model"); those stay
+ * their own family. */
+const CAPACITY = /price_cap_unmet|no_provider_under_bid|provider_capacity|insufficient capacity|capacity (?:exceeded|unavailable|limit)|over capacity|no providers? under (?:the )?bid/;
+
 export function classifyError(exitCode: number | null, stderr: string): { code: string; family: RunErrorFamily; message: string } | undefined {
   const s = stderr.toLowerCase();
-  // VS-1003: a provider capacity/bid failure — "no provider under the bid" (OpenRouter's
-  // price_cap_unmet / no_provider_under_bid) and the capacity family around it — is a momentary
-  // routing/price condition, retried every time it was seen. Matched ahead of quota (the bare
-  // `capacity` token is gone from that pattern) so a real capacity message is not read as a quota
-  // one, while a genuine quota/billing/login message still contains none of these and keeps its own
-  // family. The text is checked even when the process exited 0 but the CLI reported an error, which
-  // is the path that produced the recorded `runtime_error` / `unknown`.
-  if (/price_cap_unmet|no_provider_under_bid|provider_capacity|insufficient capacity|capacity (?:exceeded|unavailable|limit)|over capacity|no providers? (?:available|found|under (?:the )?bid)/.test(s)) {
-    return { code: 'provider_capacity', family: 'transient_upstream', message: truncate(stderr.trim() || 'no provider is available to serve this request under its price cap', 4000) };
+  const capacity = CAPACITY.test(s);
+  // VS-1003: the one case classified at a clean exit. The claude path reports an `is_error` turn that
+  // exited 0 with the bid payload as its text; without this it fell to `runtime_error` / `unknown`.
+  // Every other text check stays behind this guard, so an exit-0 turn whose text is unrecognised (or
+  // merely mentions `network`, `quota`, `auth`, …) is still not retried on this basis.
+  if (exitCode === 0) {
+    return capacity ? { code: 'provider_capacity', family: 'transient_upstream', message: truncate(stderr.trim(), 4000) } : undefined;
   }
+  // Explicit quota, auth and network/stream signals win over the generic capacity phrases: only a
+  // failure nothing else claims is read as capacity. (The bare `capacity` token is gone from the
+  // quota pattern, so a real capacity message is no longer swallowed as quota.)
   if (/rate.?limit|429|overloaded|quota|usage limit|limit reached|resets? (at|in) |out of credits|insufficient credit|spending cap|billing|out of usage/.test(s)) {
     const canned = 'provider rate limited, usage limit or quota exceeded';
     return { code: 'provider_quota', family: 'provider_quota', message: truncate(stderr.trim() || canned, 4000) };
   }
-  if (/enotfound|econnreset|etimedout|502|503|504|network/.test(s)) return { code: 'transient_upstream', family: 'transient_upstream', message: 'transient upstream failure' };
   if (/unauthori[sz]ed|401|invalid api key|not logged in|login required|authentication|oauth session expired|could not be refreshed|failed to authenticate/.test(s)) return { code: 'auth', family: 'auth', message: 'runtime authentication failed' };
+  if (capacity) return { code: 'provider_capacity', family: 'transient_upstream', message: truncate(stderr.trim() || 'no provider is available to serve this request under its price cap', 4000) };
+  if (/enotfound|econnreset|etimedout|502|503|504|network/.test(s)) return { code: 'transient_upstream', family: 'transient_upstream', message: 'transient upstream failure' };
   // VS-959: a response stream that ended before it completed. Matched on the shape (a stream, connection
   // or response that ended, closed or was terminated before completion), not one provider's sentence.
   if (/(stream|connection|response)\b[^\n]{0,40}\b(ended|closed|terminated|dropped|cut off|interrupted|disconnected)\b[^\n]{0,40}\b(before|prematurely|unexpectedly)|premature close|incomplete chunked|terminated unexpectedly/.test(s)) {
     return { code: 'stream_ended', family: 'transient_upstream', message: truncate(stderr.trim() || 'the response stream ended before completion', 4000) };
   }
   if (/enoent|command not found|no such file/.test(s)) return { code: 'tooling', family: 'tooling', message: 'runtime binary or dependency missing' };
-  if (exitCode === 0) return undefined;
   return { code: `exit_${exitCode ?? 'signal'}`, family: 'unknown', message: truncate(stderr.trim().split('\n').pop() || `exit ${exitCode}`, 4000) };
 }
 import type { RunErrorFamily } from '@weave-ai/shared';

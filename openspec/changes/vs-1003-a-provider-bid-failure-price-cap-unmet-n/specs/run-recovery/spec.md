@@ -2,7 +2,7 @@
 
 ### Requirement: A provider capacity or bid failure is a retryable transient upstream failure
 
-A runtime failure that reports the provider could not route or price the request — including the recorded `{"message":"The model provider could not process this request. Check the request, then try again or use another model.","type":"price_cap_unmet","code":"no_provider_under_bid"}` — SHALL be classified `transient_upstream` with code `provider_capacity` and SHALL enter the automatic retry ladder, whether the message arrives as an HTTP error body or as a stream error, and whether or not the runtime process itself exited cleanly. A provider error of any other shape, including a genuine bad request such as an unknown parameter or an unknown model, SHALL keep its existing non-retryable classification and SHALL NOT be retried because of this requirement. A usage-limit, quota or authentication message SHALL keep its own family even if it also mentions capacity or price.
+A runtime failure that reports the provider could not route or price the request — including the recorded `{"message":"The model provider could not process this request. Check the request, then try again or use another model.","type":"price_cap_unmet","code":"no_provider_under_bid"}` — SHALL be classified `transient_upstream` with code `provider_capacity` and SHALL enter the automatic retry ladder, whether the message arrives as an HTTP error body or as a stream error. A provider error of any other shape — including a genuine bad request or unknown model (even one that says `No providers found for unknown model`), or an explicit usage-limit, quota or authentication message — SHALL keep its existing classification and SHALL NOT be retried because of this requirement; explicit model, request, quota and authentication signals SHALL win over generic availability wording. A clean process exit with an unrecognised error text SHALL NOT become a retryable failure: only the capacity/bid shape is classified when the process exited cleanly yet the runtime reported an error.
 
 #### Scenario: The recorded payload is retried
 
@@ -19,6 +19,16 @@ A runtime failure that reports the provider could not route or price the request
 - **WHEN** a turn fails with a non-retryable provider error such as an unknown parameter or an unknown model
 - **THEN** its family is unchanged and no retry is scheduled
 
+#### Scenario: A permanent "no providers found for unknown model" is not capacity
+
+- **WHEN** a failure says `No providers found for unknown model` (a 404 or a 400 model error)
+- **THEN** it is classified as a model error and is not retried
+
+#### Scenario: A clean exit does not widen the retry
+
+- **WHEN** a runtime process exits 0 but its error text mentions `network`, `quota` or authentication without the capacity/bid shape
+- **THEN** it is not turned into a retryable failure
+
 #### Scenario: A quota message keeps its family
 
 - **WHEN** a failure carries a genuine provider-quota signal (an exhausted credit balance, `insufficient credit`, `billing`, or a `429` / `usage limit` message), even alongside price or capacity wording
@@ -26,7 +36,7 @@ A runtime failure that reports the provider could not route or price the request
 
 #### Scenario: A capacity message is not mistaken for a quota message
 
-- **WHEN** a failure says `insufficient capacity`, `capacity exceeded`, `over capacity` or `no providers available`
+- **WHEN** a failure says `insufficient capacity`, `capacity exceeded`, `over capacity` or `no provider under the bid`
 - **THEN** it is classified `provider_capacity` / `transient_upstream`, not `provider_quota`
 
 ### Requirement: A scheduled retry is visible in the failed run's transcript

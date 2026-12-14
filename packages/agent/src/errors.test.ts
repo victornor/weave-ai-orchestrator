@@ -70,11 +70,43 @@ describe('errors that arrive inside a 200 stream', () => {
     expect(classifyStreamError({ message: 'mystery' })).toMatchObject({ code: 'provider_error', family: 'unknown' });
   });
 
-  it('classifies a provider bid failure inside a stream as retryable, ahead of quota (VS-1003)', () => {
+  it('classifies a provider bid failure inside a stream as retryable (VS-1003)', () => {
     expect(classifyStreamError({ message: 'The model provider could not process this request. Check the request, then try again or use another model.', type: 'price_cap_unmet', code: 'no_provider_under_bid' })).toMatchObject({ code: 'provider_capacity', family: 'transient_upstream' });
     expect(classifyStreamError({ message: 'insufficient capacity right now' })).toMatchObject({ code: 'provider_capacity', family: 'transient_upstream' });
-    // A genuine quota message keeps its family even though it also carries no capacity signal.
+    expect(classifyStreamError({ message: 'no provider under the bid' })).toMatchObject({ code: 'provider_capacity', family: 'transient_upstream' });
+    // Explicit signals win over generic availability wording.
     expect(classifyStreamError({ message: 'Insufficient Balance' })).toMatchObject({ code: 'quota_exhausted', family: 'provider_quota' });
+    expect(classifyStreamError({ message: 'failed to authenticate' })).toMatchObject({ family: 'auth' });
+  });
+
+  it('does not read a permanent model error as retryable capacity (VS-1003)', () => {
+    const e = classifyStreamError({ message: 'No providers found for unknown model', code: 'model_not_found' });
+    expect(e.family).not.toBe('transient_upstream');
+    expect(isRetryable(e)).toBe(false);
+  });
+});
+
+describe('provider capacity and bid failures over HTTP (VS-1003)', () => {
+  it('classifies the recorded bid payload as retryable', () => {
+    const e = classifyHttp(400, '{"message":"The model provider could not process this request. Check the request, then try again or use another model.","type":"price_cap_unmet","code":"no_provider_under_bid"}');
+    expect(e).toMatchObject({ code: 'provider_capacity', family: 'transient_upstream' });
+    expect(isRetryable(e)).toBe(true);
+  });
+  it('keeps a permanent "no providers found for unknown model" a model error, not capacity', () => {
+    const e404 = classifyHttp(404, '{"error":{"message":"No providers found for unknown model"}}');
+    expect(e404).toMatchObject({ code: 'model_not_found', family: 'tooling' });
+    expect(isRetryable(e404)).toBe(false);
+    const e400 = classifyHttp(400, '{"error":{"message":"No providers available for unknown model"}}');
+    expect(e400).toMatchObject({ code: 'model_not_found', family: 'tooling' });
+    expect(isRetryable(e400)).toBe(false);
+    // A bad parameter that happens to mention capacity stays a request error.
+    const badParam = classifyHttp(400, '{"error":{"message":"Unknown parameter: capacity"}}');
+    expect(badParam).toMatchObject({ code: 'invalid_request', family: 'tooling' });
+  });
+  it('keeps an explicit quota or auth failure out of the capacity family', () => {
+    expect(classifyHttp(429, '{"error":{"message":"insufficient quota, over capacity"}}')).toMatchObject({ code: 'quota_exhausted', family: 'provider_quota' });
+    expect(classifyHttp(401, '{"error":{"message":"no providers available to authenticate"}}')).toMatchObject({ family: 'auth' });
+    expect(classifyHttp(402, '{"error":{"message":"insufficient capacity"}}')).toMatchObject({ family: 'provider_quota' });
   });
 });
 

@@ -180,32 +180,44 @@ describe('classifyError', () => {
   });
 
   it.each([
-    'No provider available for this request',
-    'no providers found matching the price cap',
+    'no provider under the bid',
+    'no providers under the bid',
     'insufficient capacity right now',
     'capacity exceeded for this model',
     'over capacity, please retry',
     'provider_capacity',
-  ])('classifies the capacity family as provider_capacity, not provider_quota (VS-1003): %s', (text) => {
+  ])('classifies the capacity/bid family as provider_capacity, not provider_quota (VS-1003): %s', (text) => {
     expect(classifyError(1, text)).toMatchObject({ code: 'provider_capacity', family: 'transient_upstream' });
   });
 
-  it('keeps a genuine quota/billing message as provider_quota now that capacity is its own family (VS-1003)', () => {
-    expect(classifyError(1, 'insufficient credit balance')?.family).toBe('provider_quota');
-    expect(classifyError(1, 'billing problem: account suspended')?.family).toBe('provider_quota');
-    expect(classifyError(1, 'you are out of credits')?.family).toBe('provider_quota');
-    expect(classifyError(1, 'your spending cap was reached')?.family).toBe('provider_quota');
-    expect(classifyError(1, 'HTTP 429 rate limited')?.family).toBe('provider_quota');
-    expect(classifyError(1, 'usage limit reached')?.family).toBe('provider_quota');
-  });
-
-  it('keeps a non-retryable provider failure unretried (VS-1003)', () => {
+  it('keeps an explicit model/request signal out of the capacity family (VS-1003)', () => {
+    // A 404 permanent error must not be retried just because it says "no providers found".
+    expect(classifyError(1, 'No providers found for unknown model')?.family).not.toBe('transient_upstream');
+    expect(classifyError(1, 'No providers available for unknown model')?.family).not.toBe('transient_upstream');
     expect(classifyError(1, "Unknown parameter: 'seed'")?.family).toBe('unknown');
     expect(classifyError(1, 'The model `gpt-x` does not exist')?.family).toBe('unknown');
   });
 
-  it('still returns undefined for a clean exit with unrecognised text (VS-1003)', () => {
+  it('lets a quota or auth signal win over a capacity phrase (VS-1003)', () => {
+    expect(classifyError(1, 'insufficient credit balance, no providers available')?.family).toBe('provider_quota');
+    expect(classifyError(1, 'billing problem: account suspended')?.family).toBe('provider_quota');
+    expect(classifyError(1, 'you are out of credits')?.family).toBe('provider_quota');
+    expect(classifyError(1, 'your spending cap was reached')?.family).toBe('provider_quota');
+    expect(classifyError(1, 'HTTP 429 rate limited, over capacity')?.family).toBe('provider_quota');
+    expect(classifyError(1, 'usage limit reached')?.family).toBe('provider_quota');
+    expect(classifyError(1, 'failed to authenticate while routing')?.family).toBe('auth');
+  });
+
+  it('limits the clean-exit exception to a capacity failure (VS-1003)', () => {
+    // Unchanged: a clean exit whose text is unrecognised is not a failure at all.
     expect(classifyError(0, 'some benign shutdown note')).toBeUndefined();
+    // The old network / quota / auth patterns must not turn an exit-0 turn into a retryable failure.
+    expect(classifyError(0, 'Unknown parameter: network')).toBeUndefined();
+    expect(classifyError(0, 'quota note in the summary')).toBeUndefined();
+    expect(classifyError(0, 'failed to authenticate')).toBeUndefined();
+    expect(classifyError(0, 'The model `gpt-x` does not exist')).toBeUndefined();
+    // Only the recorded bid case is classified at exit 0.
+    expect(classifyError(0, VS1003_CAPTURE)).toMatchObject({ code: 'provider_capacity', family: 'transient_upstream' });
   });
 });
 

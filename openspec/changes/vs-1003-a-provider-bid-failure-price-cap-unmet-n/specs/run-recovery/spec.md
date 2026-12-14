@@ -21,8 +21,13 @@ A runtime failure that reports the provider could not route or price the request
 
 #### Scenario: A quota message keeps its family
 
-- **WHEN** a failure mentions an exhausted credit balance or quota alongside price or capacity wording
+- **WHEN** a failure carries a genuine provider-quota signal (an exhausted credit balance, `insufficient credit`, `billing`, or a `429` / `usage limit` message), even alongside price or capacity wording
 - **THEN** it is classified as a provider-quota failure and not as `provider_capacity`
+
+#### Scenario: A capacity message is not mistaken for a quota message
+
+- **WHEN** a failure says `insufficient capacity`, `capacity exceeded`, `over capacity` or `no providers available`
+- **THEN** it is classified `provider_capacity` / `transient_upstream`, not `provider_quota`
 
 ### Requirement: A scheduled retry is visible in the failed run's transcript
 

@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createWakeService } from '@weave-ai/core';
 import { nowIso } from '@weave-ai/db';
 import type { ToolResult } from '@weave-ai/shared';
-import { runTool, type ToolCtx } from '../src/tools.js';
+import { runTool, toolListFor, type ToolCtx } from '../src/tools.js';
 import type { RunTokenClaims } from '../src/runtoken.js';
 import { makeHarness, type Harness } from './fakes.js';
 
@@ -38,6 +38,26 @@ const queuedSelfWakes = (h: Harness, agentId: string): Array<{ id: string; reaso
   h.db.all("SELECT id, reason, not_before AS notBefore, status FROM wakeups WHERE agent_id = ? AND source = 'self_scheduled' AND status = 'queued'", [agentId]);
 
 describe('weave_schedule_wakeup (VS-317)', () => {
+  it('advertises the allowed reason length in the worker tool schema', () => {
+    const h = makeHarness(); harness = h;
+    const tool = toolListFor('worker', h.runtime).find(({ name }) => name === 'weave_schedule_wakeup');
+    expect(tool?.inputSchema).toMatchObject({
+      properties: { reason: { description: expect.stringContaining('1–200 characters') } },
+    });
+  });
+
+  it('accepts a 200-character reason and rejects a 201-character reason', async () => {
+    const h = makeHarness(); harness = h; seed(h);
+    const rejected = await call(h, { reason: 'x'.repeat(201), delayMinutes: 20 });
+    expect(rejected).toMatchObject({ ok: false, error: { code: 'validation' } });
+    expect(queuedSelfWakes(h, 'ag_1')).toHaveLength(0);
+
+    const reason = 'x'.repeat(200);
+    const accepted = await call(h, { reason, delayMinutes: 20 });
+    expect(accepted.ok).toBe(true);
+    expect(queuedSelfWakes(h, 'ag_1')).toMatchObject([{ reason }]);
+  });
+
   it('queues a self-wake for the caller and reports its time and reason', async () => {
     const h = makeHarness(); harness = h; seed(h);
     const res = await call(h, { reason: 'check the sweep', delayMinutes: 20 });

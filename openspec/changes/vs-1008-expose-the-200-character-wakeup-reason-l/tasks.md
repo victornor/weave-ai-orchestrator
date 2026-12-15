@@ -5,4 +5,4 @@
 ## 2. Verification
 
 - [x] 2.1 Verify the generated worker tool schema advertises the range and the scheduling tool accepts a 200-character reason and rejects a 201-character reason without enqueueing it.
-- [ ] 2.2 Run the repository's tests and lint before delivery.
+- [x] 2.2 Run the repository's tests and lint before delivery.

@@ -6,4 +6,4 @@
 ## 2. Verify the instructions
 
 - [x] 2.1 Add rendered prompt regression coverage against the shared lifecycle for both planning modes and resumed planning.
-- [ ] 2.2 Run the regression tests, repository test suites, and lint before delivery.
+- [x] 2.2 Run the regression tests, repository test suites, and lint before delivery.

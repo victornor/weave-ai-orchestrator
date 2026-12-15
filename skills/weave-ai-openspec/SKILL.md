@@ -23,7 +23,6 @@ For a `task` ticket with a tracker change, write `skip_specs: true` into the cha
 |---|---|---|---|
 | `todo` | Enter `proposing`, then continue with the next row in the same turn | Transition to `proposing` succeeds | `weave_ticket_transition(id, "proposing")` |
 | `proposing` | Run or resume the **propose** workflow (`/opsx:propose <change>` on Claude/OpenCode, `$openspec-propose` on Codex) and address any gate or revision feedback | proposal, specs, design and tasks all written; `openspec validate <change> --json --strict` clean | `weave_ticket_transition(id, "proposed")` |
-| `proposed` again |
 | `proposed` | nothing — the human is deciding | — | — |
 | `approved` | the **apply** workflow (`/opsx:apply <change>` / `$openspec-apply`) | every task in `tasks.md` ticked and committed | deliver, then `in_review` — straight from `approved` when the apply finishes in one turn |
 | `in_progress` | continue apply | as above | `in_review` |

@@ -632,7 +632,7 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: 'weave_schedule_wakeup', scope: 'worker', input: z.object({
-      reason: z.string().min(1).max(200).describe('why you want to be woken; it comes back as this wakeup\'s reason'),
+      reason: z.string().min(1).max(200).describe('why you want to be woken (1–200 characters); it comes back as this wakeup\'s reason'),
       delayMinutes: z.number().positive().optional().describe('minutes from now to be woken (one of this or `at`)'),
       at: z.string().min(1).optional().describe('ISO-8601 instant to be woken at (one of this or `delayMinutes`)'),
     }),

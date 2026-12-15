@@ -5,7 +5,9 @@ description: How an Weave AI ticket maps onto the OpenSpec propose/apply workflo
 
 # OpenSpec, as Weave AI drives it
 
-> **Only for OpenSpec-on projects.** Load this when your ticket has a bound change: `weave_ticket_get(id).openspecChangeName` is non-null. If it is null the project's OpenSpec mode is off and you take the worker skill's fast path instead — record one short plan as the ticket document `approach`, then implement and open the PR. No proposal, design, spec deltas, tasks file, validation or archive. Never create a change for a project whose mode is off.
+> **Only for OpenSpec-on projects.** Load this when your ticket has a bound change: `weave_ticket_get(id).openspecChangeName` is non-null. An unbound change ticket follows the worker skill’s fast path. Enter `proposing`, record a short plan as the ticket document `approach`, then request `proposed` and wait for approval before implementing. No proposal, design, spec deltas, tasks file, validation or archive. Use the ticket’s binding to select the workflow.
+
+For a `change` ticket in `todo`, call `weave_ticket_transition(id, "proposing")` before creating or editing planning artifacts. Continue in the same turn. If the ticket is already `proposing`, continue planning from that state.
 
 Your ticket is bound to exactly one OpenSpec change. Its name is in your brief and in `weave_ticket_get(id).openspecChangeName`. **Never ask whether to create or continue a change, never pick a different name, and never work in someone else's change.** If the change does not exist yet in `work/`, create it and move on:
 
@@ -19,8 +21,8 @@ For a `task` ticket with a tracker change, write `skip_specs: true` into the cha
 
 | Ticket status | What you run | Phase is done when | You request |
 |---|---|---|---|
-| `todo` | the **propose** workflow (`/opsx:propose <change>` on Claude/OpenCode, `$openspec-propose` on Codex) | proposal, specs, design and tasks all written; `openspec validate <change> --json --strict` clean | `weave_ticket_transition(id, "proposed")` |
-| `proposing` | fix what the gate or the revision comment listed | the same as above | `proposed` again |
+| `todo` | Enter `proposing`, then continue with the next row in the same turn | Transition to `proposing` succeeds | `weave_ticket_transition(id, "proposing")` |
+| `proposing` | Run or resume the **propose** workflow (`/opsx:propose <change>` on Claude/OpenCode, `$openspec-propose` on Codex) and address any gate or revision feedback | proposal, specs, design and tasks all written; `openspec validate <change> --json --strict` clean | `weave_ticket_transition(id, "proposed")` |
 | `proposed` | nothing — the human is deciding | — | — |
 | `approved` | the **apply** workflow (`/opsx:apply <change>` / `$openspec-apply`) | every task in `tasks.md` ticked and committed | deliver, then `in_review` — straight from `approved` when the apply finishes in one turn |
 | `in_progress` | continue apply | as above | `in_review` |

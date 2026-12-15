@@ -550,7 +550,7 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: 'weave_ticket_transition', scope: 'all', input: TransitionSchema,
-    description: 'Move a ticket through the state machine. Guards apply (checkout, OpenSpec validation, merge approval). Moving to blocked requires an unblock action path saying who does what next.',
+    description: 'Move a ticket through the state machine. For a change ticket, enter proposing from todo, then request proposed from proposing once the required plan is ready. This applies with or without OpenSpec. Guards apply (checkout, OpenSpec validation, merge approval). Moving to blocked requires an unblock action path saying who does what next.',
     handler: async (ctx, i) => svc(ctx).tickets.transition(ctx.actor, writeTicket(ctx, i.id).id, { to: i.to, note: i.note, unblock: i.unblock, blockedBy: i.blockedBy }),
   },
   {

@@ -73,8 +73,8 @@ export function parseAcceptance(description: string): string[] {
 export function definitionOfDone(kind: S.TicketKind, deliveryMode: string): string {
   if (kind === 'change') {
     return deliveryMode === 'pr'
-      ? 'planning artifacts complete and validated → `proposed`; after approval implement every task, commit as you go, open a PR and record it → `in_review`; after the merge approval, sync, resolve conflicts, merge and call `weave_ticket_merge_done`.'
-      : 'planning artifacts complete and validated → `proposed`; after approval implement every task and commit → `in_review` with a branch work product; after approval merge into the default branch and call `weave_ticket_merge_done`.';
+      ? 'after plan approval implement every task, commit as you go, open a PR and record it → `in_review`; after the merge approval, sync, resolve conflicts, merge and call `weave_ticket_merge_done`.'
+      : 'after plan approval implement every task and commit → `in_review` with a branch work product; after approval merge into the default branch and call `weave_ticket_merge_done`.';
   }
   if (kind === 'task') return deliveryMode === 'pr'
     ? 'choose the ending that matches what you produced: with a diff to land, commit, open a PR and record it as a work product → `in_review`, then merge when the ticket reaches `merging`; with nothing that needs landing, state the ending and why in the transition note → `done` (no PR, no merge approval — and `done` is refused while commits are unlanded).'
@@ -142,9 +142,9 @@ export interface WorkerTemplateData extends Record<string, unknown> {
   project: Record<string, unknown>;
   ticket: Record<string, unknown>;
   worktree: { path: string; branch: string; hasAgentsFile: boolean; hasOpenspecConfig: boolean; verifiedFreshAt: string | null };
-  brief: { definitionOfDone: string; relaunchNote: string | null; noWorktree: boolean };
+  brief: { planning: string; definitionOfDone: string; relaunchNote: string | null; noWorktree: boolean };
   knowledge: { shared: string; project: string };
-  /** VS-578: true when this ticket runs the OpenSpec flow — bound to a change, or its project's mode is on. */
+  /** Change tickets use their binding. Other ticket kinds retain the project-mode default. */
   openspecPath: boolean;
   /** VS-578: true for a `change` ticket that takes the short-plan fast path (OpenSpec off, no bound change). */
   fastPath: boolean;
@@ -158,6 +158,12 @@ export function workerData(ctx: WorkspaceContext, deps: () => CoreServices, agen
   const t = ticket(ctx, agent.ticketId);
   const policies = (p?.policies ?? {}) as Record<string, unknown>;
   const deliveryMode = String(policies.deliveryMode ?? ctx.config.defaults.deliveryMode ?? 'pr');
+  const openspecPath = Boolean(t?.openspecChangeName) || (t?.kind !== 'change' && Boolean(p?.openspecEnabled));
+  const fastPath = t?.kind === 'change' && !openspecPath;
+  const plan = openspecPath
+    ? 'Create the named OpenSpec change if absent, complete the propose workflow, and validate the planning artifacts.'
+    : 'Record a short plan as the ticket document `approach` with `weave_ticket_document_put`.';
+
   return {
     workspace: { name: ctx.config.name, id: ctx.config.id },
     human: { name: humanName(ctx) },
@@ -189,13 +195,20 @@ export function workerData(ctx: WorkspaceContext, deps: () => CoreServices, agen
       hasAgentsFile: Boolean(agent.worktreePath && existsSync(join(agent.worktreePath, 'AGENTS.md'))),
       // VS-578: a bound ticket on a project whose mode was since turned off still reads the OpenSpec
       // config, so the on-disk check is paired with "is this ticket on the OpenSpec path".
-      hasOpenspecConfig: Boolean(agent.worktreePath && (p?.openspecEnabled || t?.openspecChangeName) && existsSync(join(agent.worktreePath, 'openspec', 'config.yaml'))),
+      hasOpenspecConfig: Boolean(agent.worktreePath && openspecPath && existsSync(join(agent.worktreePath, 'openspec', 'config.yaml'))),
       verifiedFreshAt: t?.originKind === 'curation' ? (p?.lastFetchedAt ?? null) : null,
     },
-    brief: { definitionOfDone: definitionOfDone((t?.kind ?? 'task') as S.TicketKind, deliveryMode), relaunchNote: opts.relaunchNote ?? null, noWorktree: !agent.worktreePath },
+    brief: {
+      planning: t?.kind === 'change'
+        ? 'From `todo`, call `weave_ticket_transition` to enter `proposing`, then continue planning in the same turn. '
+          + 'In `proposing`, prepare or revise the plan and address any gate or revision feedback. '
+          + plan + ' When ready, request `proposed` and wait for approval before implementing.'
+        : '',
+      definitionOfDone: definitionOfDone((t?.kind ?? 'task') as S.TicketKind, deliveryMode), relaunchNote: opts.relaunchNote ?? null, noWorktree: !agent.worktreePath,
+    },
     knowledge: inlineKnowledge(ctx, deps, agent),
-    openspecPath: Boolean(t?.openspecChangeName) || Boolean(p?.openspecEnabled),
-    fastPath: (t?.kind === 'change') && !(Boolean(t?.openspecChangeName) || Boolean(p?.openspecEnabled)),
+    openspecPath,
+    fastPath,
     planArtifact: Boolean(t?.planArtifactRequired),
   };
 }

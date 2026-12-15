@@ -17,7 +17,7 @@ The `weave` CLI mirrors every tool (`weave ticket get`, `weave ask`, `weave repo
 | `weave_ticket_comment` | `id`, `body` (markdown), `kind` = `comment` \| `status` \| `report` \| `relay` | the stored comment |
 | `weave_ticket_document_put` | `id`, `key` (`report` \| …), `body` | a new revision of that document; `plan` is reserved for the daemon's own generated plan digest and refuses any other writer |
 | `weave_ticket_document_get` | `id`, `key` (default `report`), `revision?` | the document's body and revision — a scout's report, or the daemon's `plan` digest, on any ticket in your project; `not_found` lists the keys that do exist |
-| `weave_ticket_transition` | `id`, `to`, `{note?, unblock?: {owner, action}, blockedBy?: [ids]}` | the new status, or the guard's rejection reasons |
+| `weave_ticket_transition` | `id`, `to`, `{note?, unblock?: {owner, action}, blockedBy?: [ids]}` | the new status, or the guard's rejection reasons. For change tickets, enter `proposing` from `todo` before requesting `proposed` in either mode. |
 | `weave_ticket_work_product` | `id`, `{type, url, title, state}` — type is `pull_request` \| `branch` \| `commit` \| `artifact` \| `preview_url` \| `report` | the recorded work product |
 | `weave_ask` | `ticketId?`, `{title, context, kind: 'question' \| 'concern' \| 'gate_finding', options: [{key, label, detail}], recommendation, allowFreeText, correlationKey}` | the created decision, owned by the weaver whichever `kind` you name; **end the turn after asking** |
 | `weave_report` | `{state, key?, note}` — state is `working` \| `needs_decision` \| `blocked` \| `paused` \| `done` \| `failed` | a `status` comment and updated liveness |

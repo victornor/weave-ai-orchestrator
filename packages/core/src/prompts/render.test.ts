@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { newId, nowIso } from '@weave-ai/db';
-import type { Agent, RoleSpec } from '@weave-ai/shared';
+import { canTransition, type Agent, type RoleSpec, type TicketStatus } from '@weave-ai/shared';
 import { makeHarness, type TestHarness } from '../testing/context.js';
 import { buildTurnPrompt, humanName, renderBrief, renderCharter, renderConductorInstructions, renderPlannerInstructions, renderSessionInstructions, renderWorkerInstructions } from './index.js';
 
@@ -200,11 +200,11 @@ describe('prompt rendering', () => {
       const w = h.db.get<Agent>('SELECT * FROM agents WHERE id = ?', [wid])!;
 
       const brief = renderBrief(h.ctx, h.deps, w);
-      expect(brief).toContain('OpenSpec is off for this project');
+      expect(brief).toContain('**Fast path.**');
       expect(brief).not.toContain('- `work/openspec/config.yaml` —');
       expect(brief).not.toMatch(/\{\{|\}\}/);
       const instructions = renderWorkerInstructions(h.ctx, h.deps, w);
-      expect(instructions).toContain('record a short plan as the ticket document `approach`');
+      expect(instructions).toContain('Record a short plan as the ticket document `approach`');
       expect(instructions).not.toContain('OpenSpec context and rules are in `work/openspec/config.yaml`.');
       expect(instructions).not.toContain('weave-ai-openspec');
       expect(instructions).not.toMatch(/\{\{[#/]?[a-z]/i);
@@ -628,19 +628,51 @@ describe('prompt rendering', () => {
     expect(prompt).not.toContain('structured final report');
   });
 
+  describe.each(['fallback', 'shipped'] as const)('change planning guidance with %s templates', (templates) => {
+    it.each([
+      { status: 'todo', bound: true, openspecEnabled: 1 },
+      { status: 'todo', bound: false, openspecEnabled: 0 },
+      { status: 'proposing', bound: true, openspecEnabled: 0 },
+      { status: 'proposing', bound: false, openspecEnabled: 1 },
+    ] as const)('guides a $status ticket with bound=$bound and project mode $openspecEnabled', ({ status, bound, openspecEnabled }) => {
+      if (templates === 'shipped') h.ctx.templatesDir = SHIPPED_TEMPLATES;
+      h.db.update('projects', h.projectId, { openspecEnabled });
+      h.db.update('tickets', ticketId, { status, openspecChangeName: bound ? 'tst-42-add-dark-mode' : null });
+
+      for (const prompt of [renderBrief(h.ctx, h.deps, worker), renderWorkerInstructions(h.ctx, h.deps, worker)]) {
+        const entry = /From `(\w+)`, call `weave_ticket_transition` to enter `(\w+)`/.exec(prompt);
+        const submission = /In `(\w+)`, prepare or revise the plan[^\n]*?request `(\w+)`/.exec(prompt);
+        expect(entry?.slice(1)).toEqual(['todo', 'proposing']);
+        expect(submission?.slice(1)).toEqual(['proposing', 'proposed']);
+        for (const edge of [entry!, submission!]) {
+          expect(canTransition('change', edge[1] as TicketStatus, edge[2] as TicketStatus)).toBe(true);
+        }
+        expect(prompt).toContain('then continue planning in the same turn');
+        expect(prompt).toContain('wait for approval before implementing');
+        if (bound) {
+          expect(prompt).toContain('complete the propose workflow, and validate the planning artifacts');
+          expect(prompt).not.toContain('ticket document `approach`');
+        } else {
+          expect(prompt).toContain('ticket document `approach`');
+          expect(prompt).not.toContain('complete the propose workflow');
+        }
+      }
+    });
+  });
+
   describe('interactive session contract in the brief and worker AGENTS.md (VS-213)', () => {
     it('with the built-in fallback templates: conversation-only done when the ticket is interactive', () => {
       h.db.update('tickets', ticketId, { interactiveSession: true });
       const brief = renderBrief(h.ctx, h.deps, worker);
       expect(brief).toContain('a good answer with nothing delivered is complete success');
       expect(brief).toContain('A conversation that ends with a good answer is done');
-      expect(brief).not.toContain('planning artifacts complete');
+      expect(brief).not.toContain('From `todo`, call `weave_ticket_transition`');
       expect(brief).not.toMatch(/\{\{|\}\}/);
     });
 
     it('with the built-in fallback templates: ordinary tickets keep the delivery definition of done', () => {
       const brief = renderBrief(h.ctx, h.deps, worker);
-      expect(brief).toContain('planning artifacts complete');
+      expect(brief).toContain('From `todo`, call `weave_ticket_transition`');
       expect(brief).not.toContain('a good answer with nothing delivered is complete success');
     });
 
@@ -651,7 +683,7 @@ describe('prompt rendering', () => {
       expect(brief).toContain('a good answer with nothing delivered is complete success');
       expect(brief).toContain('A conversation that ends with a good answer is done');
       expect(brief).not.toContain('Plan approval and merge approval are the human\'s');
-      expect(brief).not.toContain('planning artifacts complete and validated');
+      expect(brief).not.toContain('From `todo`, call `weave_ticket_transition`');
       const instructions = renderWorkerInstructions(h.ctx, h.deps, worker);
       expect(instructions).toContain('Conversation is the posture for every turn');
       expect(instructions).not.toContain('Do the phase your ticket status asks for');
@@ -663,7 +695,7 @@ describe('prompt rendering', () => {
       h.ctx.templatesDir = SHIPPED_TEMPLATES;
       const brief = renderBrief(h.ctx, h.deps, worker);
       expect(brief).toContain('Plan approval and merge approval are the human\'s');
-      expect(brief).toContain('planning artifacts complete and validated');
+      expect(brief).toContain('From `todo`, call `weave_ticket_transition`');
       expect(brief).not.toContain('a good answer with nothing delivered is complete success');
       const instructions = renderWorkerInstructions(h.ctx, h.deps, worker);
       expect(instructions).toContain('Do the phase your ticket status asks for');

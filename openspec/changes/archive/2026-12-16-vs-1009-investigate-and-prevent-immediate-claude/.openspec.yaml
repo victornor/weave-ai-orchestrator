@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-16
+goal: Investigate and prevent immediate Claude authentication failures after
+  reported login recovery

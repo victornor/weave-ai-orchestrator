@@ -1,5 +1,5 @@
 import { credentialReaderFor, reconcileRuntimeCredential } from '../workspace/loader.js';
-import { gateRuntimeForLogin, ungateRuntime } from './authgate.js';
+import { gateRuntimeForLogin, loginFailureId, LOGIN_PAUSE_CODE, ungateRuntime } from './authgate.js';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { nowIso } from '@weave-ai/db';
@@ -500,6 +500,7 @@ export async function executeRun(ctx: WorkspaceContext, deps: () => CoreServices
     Object.assign(ticket, restored);
   }
 
+  const failureAtStart = loginFailureId(ctx, setting.runtime);
   ctx.db.update('runs', runId, { status: 'running', startedAt: nowIso(), lastProgressAt: nowIso(), runtimeId: setting.runtime, model: setting.model ?? null });
   ctx.db.update('agents', agent.id, { status: 'running', runtimeId: setting.runtime, updatedAt: nowIso() });
   // The row was loaded before that update; finalize reads it for what this turn ran on, so it has to
@@ -840,6 +841,7 @@ export async function executeRun(ctx: WorkspaceContext, deps: () => CoreServices
     durationMs: Date.now() - started,
     sessionId: sessions.active(agent.id)?.id ?? null,
     cancelled: state.active.get(runId)?.cancelled ?? null,
+    failureAtStart,
     compactedInTurn: adapterCompacted,
     memory,
     record,
@@ -1181,6 +1183,7 @@ async function afterTurnHooks(ctx: WorkspaceContext, deps: () => CoreServices, a
 }
 
 export interface FinalizeInput {
+  failureAtStart?: string | null;
   run: Run; agent: Agent; role: Role | null; project: Project | null; ticket: Ticket | null; wakes: Wakeup[];
   result: TurnResult | null; failure: { code: string; family: RunErrorFamily; message: string } | null; report: RunReport | null;
   /** VS-943: no report parsed, but the turn produced a report-shaped payload the schema rejected. */
@@ -1272,6 +1275,9 @@ function finalize(ctx: WorkspaceContext, deps: () => CoreServices, sessions: Ses
   const failureMessage = memoryMessage ?? f.failure?.message ?? r?.error?.message ?? (errorCode === EMPTY_TURN_ERROR_CODE ? 'the turn produced no report-shaped payload and left nothing on its ticket (no comment, document, work product or status change); if the run shows no StructuredOutput call, check its tools.offered event' : null);
   const summary = f.report?.summary ?? memoryMessage ?? (r?.finalText ? r.finalText.slice(0, 1000) : f.failure?.message ?? null);
 
+  const staleSuccess = status === 'succeeded' && f.agent.runtimeId === 'claude'
+    && f.failureAtStart !== loginFailureId(ctx, f.agent.runtimeId);
+
   // VS-137: an authentication failure that keeps recurring on one worker, with the runtime confirmed
   // healthy enough to release every other agent in between, is a fact about the worker rather than
   // the runtime. Three in a row — this run plus its two immediate predecessors, none of which
@@ -1315,12 +1321,16 @@ function finalize(ctx: WorkspaceContext, deps: () => CoreServices, sessions: Ses
     // state prevents a successful self-closing run (or an externally closed ticket whose run is
     // being interrupted) from resurrecting the worker into the live set.
     const currentTicket = f.ticket ? ctx.db.get<{ status: string }>('SELECT status FROM tickets WHERE id = ?', [f.ticket.id]) : null;
-    const currentAgent = ctx.db.get<{ status: string }>('SELECT status FROM agents WHERE id = ?', [f.agent.id]);
+    const currentAgent = ctx.db.get<{ status: string; pauseDetail: { code?: string } | null }>(
+      'SELECT status, pause_detail_json FROM agents WHERE id = ?', [f.agent.id],
+    );
     const terminalWorkerReleased = f.agent.kind === 'worker'
       && currentTicket != null
       && TERMINAL_TICKET_STATUSES.includes(currentTicket.status as (typeof TERMINAL_TICKET_STATUSES)[number])
       && currentAgent?.status === 'done';
-    const agentStatus = terminalWorkerReleased
+    // A login pause raised during this turn still applies to the agent's next wake.
+    const retainPause = staleSuccess && currentAgent?.status === 'paused' && currentAgent.pauseDetail?.code === LOGIN_PAUSE_CODE;
+    const agentStatus = retainPause ? 'paused' : terminalWorkerReleased
       ? 'done'
       : status === 'succeeded' || shutdownInterrupted ? 'active' : (errorFamily && RETRYABLE.includes(errorFamily)) || status === 'cancelled' ? 'active' : 'error';
     ctx.db.update('agents', f.agent.id, {
@@ -1420,9 +1430,8 @@ function finalize(ctx: WorkspaceContext, deps: () => CoreServices, sessions: Ses
   } else if (status === 'failed' && f.agent.kind === 'worker' && errorFamily !== 'model_refusal') {
     parkForHuman(ctx, deps, f, errorFamily, errorCode, failureMessage);
   }
-  // A turn that ran proves this runtime's credential works, so a gate left over from an earlier
-  // outage is stale: clear it here rather than waiting for the supervisor's next probe.
-  if (status === 'succeeded') {
+  // An older Claude turn can finish after a different turn has already reported an outage.
+  if (status === 'succeeded' && !staleSuccess) {
     try { if (deps().accounts.gatedRuntimes().includes(f.agent.runtimeId)) ungateRuntime(ctx, deps, f.agent.runtimeId); } catch { /* the supervisor will clear it */ }
   }
   // A successful turn closes any retry card still waiting on the human.

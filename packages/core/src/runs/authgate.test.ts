@@ -404,6 +404,18 @@ describe('the outage is announced with the exact fix, once, and ends cleanly (VS
     expect(filed[0]!['title']).toBe('Runtime login expired: claude');
   });
 
+  it('ignores a manual check overtaken by another failure (VS-1009)', async () => {
+    gate();
+    h.services.accounts!.refresh = async () => [{ runtimeId: 'claude', billingType: 'subscription_included' }] as never;
+    const pending = recheckRuntimeLogin(h.ctx, h.deps, 'claude', { manual: true });
+    gate();
+    expect((await pending).released).toBe(false);
+    expect(resolved).toEqual([]);
+    expect(withdrawn).toEqual([]);
+    expect(notified).toHaveLength(1);
+    expect(agentRow(h.conductorId).status).toBe('paused');
+  });
+
   it('posts one recovery line, resolves the incident and withdraws the card', () => {
     gate();
     notified.length = 0;
@@ -461,6 +473,23 @@ describe('a probe alone does not lift the gate (VS-769)', () => {
     expect(withdrawn).toHaveLength(0);
   });
 
+  it.each(['missing baseline', 'unknown expiry', 'lost expiry', 'changed during probe', 'new failure'])(
+    'keeps the Claude gate with %s (VS-1009)', async (scenario) => {
+      if (scenario !== 'unknown expiry') setExpiry(1000);
+      gate();
+      if (scenario === 'missing baseline') h.db.run('DELETE FROM meta WHERE key = ?', ['login:failed_expiry:claude']);
+      if (scenario === 'lost expiry') writeFileSync(credPath(), '{}');
+      if (scenario === 'changed during probe' || scenario === 'new failure') setExpiry(2000);
+      const pending = recheckRuntimeLogin(h.ctx, h.deps, 'claude', { manual: false });
+      if (scenario === 'changed during probe') setExpiry(3000);
+      if (scenario === 'new failure') gate();
+      expect((await pending).released).toBe(false);
+      expect(h.services.accounts!.gatedRuntimes()).toEqual(['claude']);
+      expect(withdrawn).toEqual([]);
+      expect(notified).toHaveLength(1);
+    },
+  );
+
   it('releases once the credential changed and the probe describes the account', async () => {
     setExpiry(Date.parse('2026-10-04T20:00:00Z'));
     gate();
@@ -478,6 +507,36 @@ describe('a probe alone does not lift the gate (VS-769)', () => {
     setExpiry(Date.parse('2026-10-05T04:00:00Z'));   // even a changed credential does not bring the auto-probe back
     expect((await recheckRuntimeLogin(h.ctx, h.deps, 'claude', { manual: false })).released).toBe(false);
     expect((await recheckRuntimeLogin(h.ctx, h.deps, 'claude', { manual: true })).released).toBe(true);
+  });
+
+  it('isolates overlapping Claude outages and releases only the renewed workspace once (VS-1009)', async () => {
+    const other = makeHarness({ isolated: true });
+    try {
+      const dir = join(other.ctx.paths.runtimesHome, 'claude');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { expiresAt: 3000 } }));
+      other.ctx.registries.runtimes.set('claude', h.ctx.registries.runtimes.get('claude')!);
+      other.services.accounts = createAccountsService(other.ctx);
+      other.services.accounts.refresh = h.services.accounts!.refresh;
+      other.services.decisions = fakeDecisions() as never;
+      const messages: string[] = [];
+      other.services.threads = { notifyHuman: async (_actor: unknown, m: { text: string }) => { messages.push(m.text); } } as never;
+
+      setExpiry(1000);
+      gate();
+      setExpiry(2000);
+      const check = () => recheckRuntimeLogin(h.ctx, h.deps, 'claude', { manual: false });
+      const pending = [check(), check()];
+      gateRuntimeForLogin(other.ctx, other.deps, { runtimeId: 'claude' }, null);
+      expect((await Promise.all(pending)).map(r => r.released)).toEqual([true, false]);
+      expect(agentRow(h.conductorId).status).toBe('active');
+      expect(notified).toHaveLength(2);
+      expect(withdrawn).toHaveLength(1);
+      expect((await recheckRuntimeLogin(other.ctx, other.deps, 'claude', { manual: false })).released).toBe(false);
+      expect(other.services.accounts.gatedRuntimes()).toEqual(['claude']);
+      expect(other.db.get<Agent>('SELECT * FROM agents WHERE id = ?', [other.conductorId])?.status).toBe('paused');
+      expect(messages).toHaveLength(1);
+    } finally { other.cleanup(); }
   });
 
   it('a manual re-check releases even when the credential file looks unchanged', async () => {

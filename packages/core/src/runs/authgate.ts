@@ -12,7 +12,7 @@
  * may be on the same runtime and therefore unable to take one. The supervisor's probe clears all of
  * it again without the human answering anything.
  */
-import { nowIso } from '@weave-ai/db';
+import { newId, nowIso } from '@weave-ai/db';
 import { LOGIN_PAUSE_CODE, OcError, runtimeLoginFix, type Agent } from '@weave-ai/shared';
 import type { CoreServices } from '../api.js';
 import type { WorkspaceContext } from '../context.js';
@@ -50,6 +50,12 @@ const manualOnlyKey = (runtimeId: string): string => `login:manual_only:${runtim
 const getMeta = (ctx: WorkspaceContext, key: string): string | null => ctx.db.get<{ value: string }>('SELECT value FROM meta WHERE key = ?', [key])?.value ?? null;
 const setMeta = (ctx: WorkspaceContext, key: string, value: string): void => { ctx.db.run('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', [key, value]); };
 const delMeta = (ctx: WorkspaceContext, key: string): void => { ctx.db.run('DELETE FROM meta WHERE key = ?', [key]); };
+
+// VS-1009: workspace-local and retained across releases. Two failures can share a timestamp.
+const claudeFailureKey = 'login:last_failure_id:claude';
+export function loginFailureId(ctx: WorkspaceContext, runtimeId: string): string | null {
+  return runtimeId === 'claude' ? getMeta(ctx, claudeFailureKey) : null;
+}
 
 /** One open finding per ticket, whatever fails and however often, while the ticket's worker stays paused for this. */
 export const authOutageCorrelationKey = (ticketId: string): string => `auth-outage:${ticketId}`;
@@ -100,6 +106,7 @@ export function gateRuntimeForLogin(
     try { fn(); } catch (e) { log.error({ err: String(e), step: name, runtimeId }, `gating ${runtimeId} for an expired login failed at ${name}`); }
   };
 
+  if (runtimeId === 'claude') step('invalidate pending recovery checks', () => setMeta(ctx, claudeFailureKey, newId()));
   step('record the credential failure', () => { deps().accounts.noteAuthFailure(runtimeId, detail); });
 
   // VS-769: a gate that comes back soon after a probe released it means the probe lied (the CLI can
@@ -266,13 +273,24 @@ export async function recheckRuntimeLogin(
   ctx: WorkspaceContext, deps: () => CoreServices, runtimeId: string, opts: { manual: boolean },
 ): Promise<{ released: boolean; reason: string | null }> {
   const accounts = deps().accounts;
-  if (!accounts.credential(runtimeId).present) return { released: false, reason: `no ${runtimeId} credential on the daemon's host` };
+  const failureId = loginFailureId(ctx, runtimeId);
+  const credential = accounts.credential(runtimeId);
+  if (!credential.present) return { released: false, reason: `no ${runtimeId} credential on the daemon's host` };
   if (!opts.manual) {
     if (getMeta(ctx, manualOnlyKey(runtimeId))) return { released: false, reason: 'a probe released this gate and it failed again; waiting for a successful turn or a manual re-check' };
     if (!accounts.loginChangedSinceFailure(runtimeId)) return { released: false, reason: 'the credential has not changed since the failure' };
   }
   const [described] = await accounts.refresh([runtimeId]);
   if (!described || described.billingType === 'unknown') return { released: false, reason: `the ${runtimeId} probe could not describe the account` };
+  if (runtimeId === 'claude') {
+    if (failureId !== loginFailureId(ctx, runtimeId) || !accounts.gatedRuntimes().includes(runtimeId)) {
+      return { released: false, reason: 'the login gate changed during the check' };
+    }
+    const current = accounts.credential(runtimeId);
+    if (!current.present || (!opts.manual && current.expiresAt !== credential.expiresAt)) {
+      return { released: false, reason: 'the Claude credential changed during the check' };
+    }
+  }
   ungateRuntime(ctx, deps, runtimeId);
   setMeta(ctx, probeReleasedKey(runtimeId), String(Date.now()));
   return { released: true, reason: null };

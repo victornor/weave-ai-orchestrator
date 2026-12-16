@@ -16,7 +16,7 @@ import { createProjectsService } from '../projects/index.js';
 import { createWakeService } from '../wake/index.js';
 import { createAccountsService } from '../usage/accounts.js';
 import { createKnowledgeUsageService } from '../knowledge/index.js';
-import { gateRuntimeForLogin, LOGIN_PAUSE_CODE, loginCorrelationKey, ungateRuntime } from './authgate.js';
+import { gateRuntimeForLogin, LOGIN_PAUSE_CODE, loginCorrelationKey, recheckRuntimeLogin, ungateRuntime } from './authgate.js';
 import { createRunsService } from './index.js';
 import { createDispatcher, type CoreDispatcher } from './dispatcher.js';
 import { countRetries, executeRun } from './engine.js';
@@ -1494,12 +1494,13 @@ describe('run engine', () => {
       it('keeps the Claude gate and queued work when an older turn succeeds (VS-1009)', async () => {
         h.ctx.isolated = true;
         h.ctx.registries.runtimes.set('claude', runtime);
-        h.ctx.config.models.weaver.runtime = 'claude';
+        h.ctx.config.models.weaver = { runtime: 'claude', model: null };
         const waiting = h.addWorker(null);
-        const wake = h.services.wake!.enqueue(h.conductorId, { source: 'human_message', reason: 'first', requestedBy: { kind: 'human', id: 'u1' } });
+        const request = { source: 'human_message', reason: 'work', requestedBy: { kind: 'human', id: 'u1' } } as const;
+        const wake = h.services.wake!.enqueue(h.conductorId, request);
         runtime.queue.push(() => {
+          h.services.wake!.enqueue(h.conductorId, request);
           gateRuntimeForLogin(h.ctx, h.deps, { runtimeId: 'claude' }, null);
-          h.services.wake!.enqueue(waiting, { source: 'system', reason: 'waiting', requestedBy: { kind: 'human', id: 'u1' } });
           return IDLE_OTHER;
         });
         const run = await runOnce();
@@ -1513,7 +1514,25 @@ describe('run engine', () => {
           });
         }
         await dispatcher.tick();
-        expect(h.db.all('SELECT status FROM wakeups WHERE agent_id = ?', [waiting])).toEqual([{ status: 'queued' }]);
+        const queued = h.db.all<{ id: string }>("SELECT id FROM wakeups WHERE agent_id = ? AND status = 'queued'", [h.conductorId]);
+        expect(queued).toHaveLength(1);
+
+        mkdirSync(join(h.ctx.paths.runtimesHome, 'claude'), { recursive: true });
+        h.services.accounts!.refresh = async () => [{ runtimeId: 'claude', billingType: 'subscription_included' }] as never;
+        const recheck = () => recheckRuntimeLogin(h.ctx, h.deps, 'claude', { manual: true });
+        expect((await recheck()).released).toBe(true);
+        runtime.queue.push({ error: { code: 'oauth_expired', family: 'auth', message: 'expired' } } as never);
+        const failed = await runOnce();
+        expect(failed.errorFamily).toBe('auth');
+        expect(failed.wakeupIds).toEqual([queued[0]!.id]);
+        expect(notified).toHaveLength(3);
+        expect(h.services.accounts!.gatedRuntimes()).toEqual(['claude']);
+        expect((await recheck()).released).toBe(true);
+        runtime.queue.push(IDLE_OTHER);
+        const resumed = await runOnce();
+        expect(resumed.status).toBe('succeeded');
+        expect(resumed.wakeupIds).toEqual(failed.wakeupIds);
+        expect(notified).toHaveLength(4);
       });
 
       it('schedules no retry at all', async () => {

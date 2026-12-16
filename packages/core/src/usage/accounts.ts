@@ -234,8 +234,10 @@ export function createAccountsService(ctx: WorkspaceContext): AccountsService {
 
     loginChangedSinceFailure(runtimeId: string): boolean {
       const recorded = ctx.db.get<{ value: string }>('SELECT value FROM meta WHERE key = ?', [failedExpiryKey(runtimeId)])?.value;
-      if (recorded === undefined) return true;           // gated before this was recorded: the probe is all there is
       const current = readCredentialFacts(ctx, runtimeId).expiresAt ?? '';
+      // Claude can describe an account with a dead refresh token. Require positive change evidence.
+      if (runtimeId === 'claude') return !!recorded && !!current && current !== recorded;
+      if (recorded === undefined) return true;
       if (recorded === '' && current === '') return true; // the runtime does not report an expiry: nothing to compare
       return current !== recorded;
     },

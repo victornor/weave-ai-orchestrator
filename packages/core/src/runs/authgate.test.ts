@@ -509,6 +509,36 @@ describe('a probe alone does not lift the gate (VS-769)', () => {
     expect((await recheckRuntimeLogin(h.ctx, h.deps, 'claude', { manual: true })).released).toBe(true);
   });
 
+  it('isolates overlapping Claude outages and releases only the renewed workspace once (VS-1009)', async () => {
+    const other = makeHarness({ isolated: true });
+    try {
+      const dir = join(other.ctx.paths.runtimesHome, 'claude');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { expiresAt: 3000 } }));
+      other.ctx.registries.runtimes.set('claude', h.ctx.registries.runtimes.get('claude')!);
+      other.services.accounts = createAccountsService(other.ctx);
+      other.services.accounts.refresh = h.services.accounts!.refresh;
+      other.services.decisions = fakeDecisions() as never;
+      const messages: string[] = [];
+      other.services.threads = { notifyHuman: async (_actor: unknown, m: { text: string }) => { messages.push(m.text); } } as never;
+
+      setExpiry(1000);
+      gate();
+      setExpiry(2000);
+      const check = () => recheckRuntimeLogin(h.ctx, h.deps, 'claude', { manual: false });
+      const pending = [check(), check()];
+      gateRuntimeForLogin(other.ctx, other.deps, { runtimeId: 'claude' }, null);
+      expect((await Promise.all(pending)).map(r => r.released)).toEqual([true, false]);
+      expect(agentRow(h.conductorId).status).toBe('active');
+      expect(notified).toHaveLength(2);
+      expect(withdrawn).toHaveLength(1);
+      expect((await recheckRuntimeLogin(other.ctx, other.deps, 'claude', { manual: false })).released).toBe(false);
+      expect(other.services.accounts.gatedRuntimes()).toEqual(['claude']);
+      expect(other.db.get<Agent>('SELECT * FROM agents WHERE id = ?', [other.conductorId])?.status).toBe('paused');
+      expect(messages).toHaveLength(1);
+    } finally { other.cleanup(); }
+  });
+
   it('a manual re-check releases even when the credential file looks unchanged', async () => {
     setExpiry(Date.parse('2026-10-04T20:00:00Z'));
     gate();

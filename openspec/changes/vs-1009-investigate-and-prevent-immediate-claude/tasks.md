@@ -5,9 +5,9 @@
 
 ## 2. Correct demonstrated release paths
 
-- [ ] 2.1 Guard demonstrated stale completions and checks against newer failures. Verify deterministic overlap tests retain the pause, incident, decision and wakes without a recovery notice.
-- [ ] 2.2 Correct demonstrated Claude expiry comparison gaps. Verify unchanged or missing evidence holds the gate, genuine renewal releases once, and manual checks and other runtimes retain their contracts.
-- [ ] 2.3 Test independent workspace credentials and immediate repeat auth failure after release. Assert scoped wake dispatch, renewed reporting and pauses, periodic lockout and subsequent genuine recovery.
+- [x] 2.1 Guard demonstrated stale completions and checks against newer failures. Verify deterministic overlap tests retain the pause, incident, decision and wakes without a recovery notice.
+- [x] 2.2 Correct demonstrated Claude expiry comparison gaps. Verify unchanged or missing evidence holds the gate, genuine renewal releases once, and manual checks and other runtimes retain their contracts.
+- [x] 2.3 Test independent workspace credentials and immediate repeat auth failure after release. Assert scoped wake dispatch, renewed reporting and pauses, periodic lockout and subsequent genuine recovery.
 
 ## 3. Verify
 

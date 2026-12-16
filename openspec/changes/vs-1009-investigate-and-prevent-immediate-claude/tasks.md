@@ -1,7 +1,7 @@
 ## 1. Reproduce and trace
 
-- [ ] 1.1 Trace turn failure, supervisor and manual probes, successful completion and wake dispatch. Record the evidence and limits of incident attribution on VS-1009.
-- [ ] 1.2 Use isolated fake Claude credentials and simulated results to test late turn success, a newer failure during a check and unknown expiry evidence. Record which cases wrongly release queued work before edits. If only external failure is supported, report it and stop before production changes.
+- [x] 1.1 Trace turn failure, supervisor and manual probes, successful completion and wake dispatch. Record the evidence and limits of incident attribution on VS-1009.
+- [x] 1.2 Use isolated fake Claude credentials and simulated results to test late turn success, a newer failure during a check and unknown expiry evidence. Record which cases wrongly release queued work before edits. If only external failure is supported, report it and stop before production changes.
 
 ## 2. Correct demonstrated release paths
 

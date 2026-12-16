@@ -404,6 +404,18 @@ describe('the outage is announced with the exact fix, once, and ends cleanly (VS
     expect(filed[0]!['title']).toBe('Runtime login expired: claude');
   });
 
+  it('ignores a manual check overtaken by another failure (VS-1009)', async () => {
+    gate();
+    h.services.accounts!.refresh = async () => [{ runtimeId: 'claude', billingType: 'subscription_included' }] as never;
+    const pending = recheckRuntimeLogin(h.ctx, h.deps, 'claude', { manual: true });
+    gate();
+    expect((await pending).released).toBe(false);
+    expect(resolved).toEqual([]);
+    expect(withdrawn).toEqual([]);
+    expect(notified).toHaveLength(1);
+    expect(agentRow(h.conductorId).status).toBe('paused');
+  });
+
   it('posts one recovery line, resolves the incident and withdraws the card', () => {
     gate();
     notified.length = 0;
@@ -460,6 +472,23 @@ describe('a probe alone does not lift the gate (VS-769)', () => {
     expect(h.services.accounts!.gatedRuntimes()).toEqual(['claude']);
     expect(withdrawn).toHaveLength(0);
   });
+
+  it.each(['missing baseline', 'unknown expiry', 'lost expiry', 'changed during probe', 'new failure'])(
+    'keeps the Claude gate with %s (VS-1009)', async (scenario) => {
+      if (scenario !== 'unknown expiry') setExpiry(1000);
+      gate();
+      if (scenario === 'missing baseline') h.db.run('DELETE FROM meta WHERE key = ?', ['login:failed_expiry:claude']);
+      if (scenario === 'lost expiry') writeFileSync(credPath(), '{}');
+      if (scenario === 'changed during probe' || scenario === 'new failure') setExpiry(2000);
+      const pending = recheckRuntimeLogin(h.ctx, h.deps, 'claude', { manual: false });
+      if (scenario === 'changed during probe') setExpiry(3000);
+      if (scenario === 'new failure') gate();
+      expect((await pending).released).toBe(false);
+      expect(h.services.accounts!.gatedRuntimes()).toEqual(['claude']);
+      expect(withdrawn).toEqual([]);
+      expect(notified).toHaveLength(1);
+    },
+  );
 
   it('releases once the credential changed and the probe describes the account', async () => {
     setExpiry(Date.parse('2026-10-04T20:00:00Z'));

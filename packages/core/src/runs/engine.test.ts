@@ -16,7 +16,7 @@ import { createProjectsService } from '../projects/index.js';
 import { createWakeService } from '../wake/index.js';
 import { createAccountsService } from '../usage/accounts.js';
 import { createKnowledgeUsageService } from '../knowledge/index.js';
-import { LOGIN_PAUSE_CODE, loginCorrelationKey, ungateRuntime } from './authgate.js';
+import { gateRuntimeForLogin, LOGIN_PAUSE_CODE, loginCorrelationKey, ungateRuntime } from './authgate.js';
 import { createRunsService } from './index.js';
 import { createDispatcher, type CoreDispatcher } from './dispatcher.js';
 import { countRetries, executeRun } from './engine.js';
@@ -1490,6 +1490,31 @@ describe('run engine', () => {
       });
 
       const failAuth = (n = 1) => failOnce({ error: { code: 'oauth_expired', family: 'auth', message: 'OAuth session expired and could not be refreshed' } }, n);
+
+      it('keeps the Claude gate and queued work when an older turn succeeds (VS-1009)', async () => {
+        h.ctx.isolated = true;
+        h.ctx.registries.runtimes.set('claude', runtime);
+        h.ctx.config.models.weaver.runtime = 'claude';
+        const waiting = h.addWorker(null);
+        const wake = h.services.wake!.enqueue(h.conductorId, { source: 'human_message', reason: 'first', requestedBy: { kind: 'human', id: 'u1' } });
+        runtime.queue.push(() => {
+          gateRuntimeForLogin(h.ctx, h.deps, { runtimeId: 'claude' }, null);
+          h.services.wake!.enqueue(waiting, { source: 'system', reason: 'waiting', requestedBy: { kind: 'human', id: 'u1' } });
+          return IDLE_OTHER;
+        });
+        const run = await runOnce();
+        expect(run.status).toBe('succeeded');
+        expect(run.wakeupIds).toEqual([wake.id]);
+        expect(h.services.accounts!.gatedRuntimes()).toEqual(['claude']);
+        expect(notified).toHaveLength(1);
+        for (const id of [waiting, h.conductorId]) {
+          expect(h.db.get<Agent>('SELECT * FROM agents WHERE id = ?', [id])).toMatchObject({
+            status: 'paused', pauseDetail: { code: LOGIN_PAUSE_CODE },
+          });
+        }
+        await dispatcher.tick();
+        expect(h.db.all('SELECT status FROM wakeups WHERE agent_id = ?', [waiting])).toEqual([{ status: 'queued' }]);
+      });
 
       it('schedules no retry at all', async () => {
         const { workerId } = await failAuth();

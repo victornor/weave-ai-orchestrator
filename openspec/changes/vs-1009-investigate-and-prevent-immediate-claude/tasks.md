@@ -11,4 +11,4 @@
 
 ## 3. Verify
 
-- [ ] 3.1 Run focused tests, lint, capped sequential full suites and strict OpenSpec validation. Document results and any remaining uncertainty on the ticket.
+- [x] 3.1 Run focused tests, lint, capped sequential full suites and strict OpenSpec validation. Document results and any remaining uncertainty on the ticket.

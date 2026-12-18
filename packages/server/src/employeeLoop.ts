@@ -1,6 +1,7 @@
 import { TelegramClient } from '@weave-ai/channel-telegram';
 import { measure } from './employeeMonitor.js';
 import {
+  flattenWakes,
   queueAssignment,
   dispatchEmployee,
   employeeActivity,
@@ -9,7 +10,7 @@ import {
   type WorkspaceContext,
 } from '@weave-ai/core';
 import { nowIso, newId } from '@weave-ai/db';
-import type { EmployeeIncident, Employee, EmployeeDuty } from '@weave-ai/shared';
+import type { EmployeeIncident, Employee, EmployeeDuty, Wakeup } from '@weave-ai/shared';
 
 export const botSecret = (id: string) => 'WEAVE_EMPLOYEE_TELEGRAM_' + id;
 type Message = {
@@ -120,9 +121,56 @@ export class EmployeeLoop {
         continue;
       }
       const client = new TelegramClient({ botToken: token });
+      this.once('typing' + e.id, () => this.typing(e, client));
       this.once('in' + e.id, () => this.receive(e, client));
       this.once('out' + e.id, () => this.send(e, client));
     }
+  }
+  // Start immediately, then refresh from the existing three-second loop. The
+  // running/claimed join also covers a missed event without a per-chat timer.
+  onRunStarted(runId: string) {
+    this.once('startTyping' + runId, async () => {
+      const e = this.ctx.db.get<Employee>(
+        `SELECT e.* FROM employees e JOIN runs r ON r.agent_id=e.id
+         WHERE r.id=? AND e.state='active' AND e.bot_id IS NOT NULL`,
+        [runId],
+      );
+      if (!e || !this.current(e)) return;
+      const token = this.services.secrets.value(botSecret(e.id));
+      if (token) this.once('typing' + e.id, () => this.typing(e, new TelegramClient({ botToken: token })));
+    });
+  }
+  private async typing(e: Employee, client: TelegramClient) {
+    const { db } = this.ctx;
+    const wakes = db.all<Wakeup>(
+      `SELECT w.* FROM wakeups w JOIN runs r ON r.id=w.run_id
+       WHERE w.agent_id=? AND w.status='claimed' AND r.status='running'`,
+      [e.id],
+    );
+    // Never broadcast activity from a dashboard, scheduled or mixed-chat turn.
+    const messages = flattenWakes(wakes).filter((w) => w.source === 'human_message');
+    let target: { chat: string; topic: number | null } | undefined;
+    for (const { payload } of messages) {
+      if (payload.threadId !== e.threadId || typeof payload.messageId !== 'string') return;
+      const route = db.get<{ chat: string; topic: number | null }>('SELECT chat,topic FROM employee_inbound WHERE id=?', [
+        payload.messageId,
+      ]);
+      if (!route || ![e.profile.owner, e.profile.group].includes(route.chat)) return;
+      if (target && (target.chat !== route.chat || target.topic !== route.topic)) return;
+      target = route;
+    }
+    if (!target) return;
+    await client
+      .call(
+        'sendChatAction',
+        {
+          chat_id: target.chat,
+          action: 'typing',
+          ...(target.topic === null ? {} : { message_thread_id: target.topic }),
+        },
+        { signal: this.stopSignal.signal, timeoutMs: 2500 },
+      )
+      .catch(() => undefined);
   }
   private async followTickets(e: Employee) {
     const { db } = this.ctx;

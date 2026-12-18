@@ -16,6 +16,8 @@ Create one bot per employee in BotFather. Enter its token in employee settings a
 
 To use a group, add the bot and enter the signed numeric group ID. Use a dedicated trusted group. The employee shares its session context with dashboard chat and private messages. Incoming text must be from the configured owner and explicitly mention the bot, address a command to it or reply to its message. Keep bot-to-bot communication off. If Telegram does not deliver plain mentions with privacy mode on, use replies, addressed commands, or disable group privacy in BotFather and re-add the bot. In the latter mode Telegram can deliver unrelated messages to the daemon, which filters them before persisting text. A group answer is visible to the entire group. Use private chat for sensitive information.
 
+During a Telegram reply the employee refreshes the typing indicator every three seconds in the originating chat and topic. Dashboard-only turns, scheduled work and mixed chats do not show typing.
+
 The outbox retries failed sends with backoff. A network failure after Telegram accepts a send can cause a duplicate. Scheduled results and ticket notices go to the private chat. A message typed on the dashboard can also produce a private Telegram answer.
 
 ## Responsibilities and the queue

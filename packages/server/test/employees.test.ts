@@ -115,6 +115,51 @@ it('hires into a real workspace, stores no visible bot token, alerts only on hea
     expect(db.all('SELECT chat FROM employee_delivery')).toEqual([{ chat: '42' }, { chat: '42' }]);
     const msg = await services.threads.inbound({ kind: 'human', id: '42' }, e.threadId, 'Status?');
     db.insert('employee_inbound', { id: msg.id, chat: '-100', topic: 7 });
+    const wake = services.wake.listForAgent(e.id, ['queued'])[0]!;
+    db.insert('runs', {
+      id: 'typing-run',
+      workspaceId: ctx.workspaceId,
+      agentId: e.id,
+      runtimeId: 'claude',
+      turnEpoch: 1,
+      cwd: ctx.paths.root,
+      status: 'running',
+      createdAt: new Date().toISOString(),
+    });
+    db.update('wakeups', wake.id, { status: 'claimed', runId: 'typing-run' });
+    const actions: unknown[] = [];
+    vi.stubGlobal('fetch', async (url: string, opts: RequestInit) => {
+      if (url.endsWith('sendChatAction')) actions.push(JSON.parse(String(opts.body)));
+      return Response.json({ ok: true, result: [] });
+    });
+    const group = { chat_id: '-100', message_thread_id: 7, action: 'typing' };
+    loop.onRunStarted('typing-run');
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(actions).toEqual([group]);
+    loop.tick();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(actions).toEqual([group, group]);
+    db.update('employee_inbound', msg.id, { chat: '42', topic: null });
+    loop.tick();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(actions.at(-1)).toEqual({ chat_id: '42', action: 'typing' });
+    db.update('employee_inbound', msg.id, { chat: '-100', topic: 7 });
+    const payload = { threadId: e.threadId, messageId: msg.id };
+    db.update('wakeups', wake.id, {
+      source: 'human_message',
+      payloadJson: {
+        ...payload,
+        bundle: [{ source: 'human_message', payload: { ...payload, messageId: 'dashboard' } }],
+      },
+    });
+    loop.tick();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(actions).toHaveLength(3);
+    db.update('wakeups', wake.id, { payloadJson: payload });
+    db.update('runs', 'typing-run', { status: 'succeeded' });
+    loop.tick();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(actions).toHaveLength(3);
     await services.threads.outbound({ kind: 'agent', id: e.id }, e.threadId, 'All clear', { replyToMessageId: msg.id });
     expect(db.get("SELECT chat,topic FROM employee_delivery WHERE body='All clear'")).toEqual({ chat: '-100', topic: 7 });
     expect((await post(e.id + '/state', { state: 'paused' })).status).toBe(200);

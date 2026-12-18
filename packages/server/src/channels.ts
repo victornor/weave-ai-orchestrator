@@ -216,6 +216,7 @@ export class ChannelManager {
   // ---------- events ----------
 
   private async onEvent(ev: WorkspaceEvent): Promise<void> {
+    if (ev.type === 'run.started') { this.employees.onRunStarted(ev.entityId); return; }
     if (this.stopped) return;
     if (ev.type === 'thread.message') { await this.drain(); return; }
     // VS-604: an ephemeral frame, absent from `EventType`; it is how a live run reaches a channel.

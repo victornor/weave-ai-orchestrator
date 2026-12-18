@@ -1,6 +1,7 @@
 import type { CSSProperties } from 'react';
 import {
   Activity,
+  ContactRound,
   BookOpen,
   CircleArrowUp,
   Clock,
@@ -31,6 +32,7 @@ export const V2_ICONS: Record<V2GlyphName, LucideIcon> = {
   needs: Inbox,
   live: Activity,
   work: Kanban,
+  employees: ContactRound,
   roles: Users,
   knowledge: BookOpen,
   runs: List,

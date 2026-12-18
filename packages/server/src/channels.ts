@@ -3,6 +3,7 @@
  * messages into `threads`, and drains outbound `thread_messages` rows with `delivery_status =
  * 'pending'` through the owning adapter with capability degradation and backoff.
  */
+import { EmployeeLoop } from './employeeLoop.js';
 import type { ChannelAdapter, ChannelProgress, CanonicalMessage, CanonicalPart, InboundMessage, RejectedContact, RunningChannel } from '@weave-ai/channel-sdk';
 import { degrade, textMessage } from '@weave-ai/channel-sdk';
 import type { Actor, CoreServices, SecretsService, WorkspaceContext } from '@weave-ai/core';
@@ -71,7 +72,8 @@ export class ChannelManager {
   /** The effective config each kind was last (re)started with, so `workspace.updated` only restarts a kind whose config actually changed (VS-135). */
   private lastEffectiveConfig = new Map<string, string>();
 
-  constructor(private ctx: WorkspaceContext, private services: CoreServices) {}
+  private employees: EmployeeLoop;
+  constructor(private ctx: WorkspaceContext, private services: CoreServices) { this.employees = new EmployeeLoop(ctx,services); }
 
   /** Every channel named under `channels:` or in `weaver.channels`. */
   configuredKinds(): string[] {
@@ -79,6 +81,7 @@ export class ChannelManager {
   }
 
   async start(): Promise<void> {
+    this.employees.start();
     for (const kind of this.configuredKinds()) {
       await this.startOne(kind);
     }
@@ -90,6 +93,7 @@ export class ChannelManager {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    await this.employees.stop();
     this.unsubscribe?.();
     if (this.sweep) clearInterval(this.sweep);
     for (const [kind, handle] of this.running) {

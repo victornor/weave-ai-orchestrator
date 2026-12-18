@@ -1,3 +1,4 @@
+import { queueEmployeeReply } from '../employees.js';
 import { newId, nowIso, threadRow, type Db } from '@weave-ai/db';
 import { OcError, projectLabel, type Attachment, type AttachmentPart, type ChannelThread, type ThreadMessage, type ThreadSearchResult } from '@weave-ai/shared';
 import type { Actor, CoreServices, ThreadsService } from '../api.js';
@@ -467,6 +468,7 @@ export function createThreadsService(ctx: WorkspaceContext, deps: () => CoreServ
           db.update('thread_messages', msg.id, { partsJson: attachmentParts });
           msg.parts = attachmentParts;
         }
+        queueEmployeeReply(ctx, t.id, msg.id, body, targetIds);
         recordActivity(db, ws, actor, 'thread.outbound', 'thread_message', msg.id, { threadId: t.id, channel: kind }, t.ticketId);
         ctx.events.emit('thread.message', 'thread_message', msg.id, { ...msg, channelKind: kind, ticketId: t.ticketId });
         return msg;

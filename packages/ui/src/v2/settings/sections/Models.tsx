@@ -70,8 +70,8 @@ function RuntimeOptionsEditor({ runtime, runtimes, options, onChange }: {
 }
 
 /** One agent's runtime / model / thinking, side by side in one row, with its runtime options beneath. */
-function ModelControls({ label, setting, runtimes, recessed, runtimeOptional, preserveEffortOnRuntimeChange, workspace, onChange }: {
-  label: string; setting: T.ModelSetting; runtimes: T.RuntimeInfo[]; recessed?: boolean;
+export function ModelControls({ basic, label, setting, runtimes, recessed, runtimeOptional, preserveEffortOnRuntimeChange, workspace, onChange }: {
+  basic?: boolean; label: string; setting: T.ModelSetting; runtimes: T.RuntimeInfo[]; recessed?: boolean;
   runtimeOptional?: boolean; preserveEffortOnRuntimeChange?: boolean; workspace?: string; onChange: (next: T.ModelSetting) => void;
 }): React.ReactElement {
   const models = useRuntimeModels(setting.runtime, workspace);
@@ -91,7 +91,7 @@ function ModelControls({ label, setting, runtimes, recessed, runtimeOptional, pr
           <select aria-label={`${label} runtime`} className={ctl} value={setting.runtime}
             onChange={(e) => {
               setFreeText(false);
-              onChange({ ...setting, runtime: e.target.value, ...(preserveEffortOnRuntimeChange ? {} : { effort: undefined }) });
+              onChange({ ...setting, ...(basic ? { model: null } : {}), runtime: e.target.value, ...(preserveEffortOnRuntimeChange ? {} : { effort: undefined }) });
             }}>
             {runtimeOptional ? <option value="">choose a runtime…</option> : null}
             {runtimes.map((r) => (
@@ -143,7 +143,7 @@ function ModelControls({ label, setting, runtimes, recessed, runtimeOptional, pr
           )}
         </div>
       ) : null}
-      {configured ? <div className="flex flex-wrap items-center gap-2 sm:col-span-3">
+      {configured && !basic ? <div className="flex flex-wrap items-center gap-2 sm:col-span-3">
         <span className="ac-label">auto-compact</span>
         <select
           aria-label={`${label} auto-compact mode`}
@@ -177,7 +177,7 @@ function ModelControls({ label, setting, runtimes, recessed, runtimeOptional, pr
         </span>
       </div> : null}
       </div>
-      {configured ? <RuntimeOptionsEditor runtime={setting.runtime} runtimes={runtimes} options={setting.options}
+      {configured && !basic ? <RuntimeOptionsEditor runtime={setting.runtime} runtimes={runtimes} options={setting.options}
         onChange={(options) => onChange({ ...setting, options })} /> : null}
     </div>
   );

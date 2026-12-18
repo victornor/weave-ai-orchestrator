@@ -134,6 +134,10 @@ Three rules worth internalising:
 3. **A worker never merges without human approval** unless the ticket has `autoMerge` on (off by
    default; the weaver never turns it on by itself).
 
+## Project employees
+
+[Hire an employee](docs/EMPLOYEES.md) from a project to monitor services, deliver reports in Telegram and take ownership of tickets.
+
 ## Requirements
 
 | | |

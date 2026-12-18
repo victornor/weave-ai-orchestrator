@@ -17,6 +17,7 @@ export type V2GlyphName =
   | 'chats'
   | 'chat'
   | 'work'
+  | 'employees'
   | 'roles'
   | 'knowledge'
   | 'plugin'
@@ -54,6 +55,7 @@ export const V2_WORKSPACE: V2Dest[] = [
   { key: 'ws-chat', label: 'Chat', glyph: 'chat', scopeKind: 'workspace', path: '/w/$ws/chat' },
   { key: 'ws-needs', label: 'Needs you', glyph: 'needs', scopeKind: 'workspace', path: '/w/$ws/needs', count: 'needs' },
   { key: 'ws-work', label: 'Work', glyph: 'work', scopeKind: 'workspace', path: '/w/$ws/work' },
+  { key: 'ws-employees', label: 'Employees', glyph: 'employees', scopeKind: 'workspace', path: '/w/$ws/employees' },
   { key: 'ws-roles', label: 'Roles', glyph: 'roles', scopeKind: 'workspace', path: '/w/$ws/roles' },
   { key: 'ws-knowledge', label: 'Knowledge', glyph: 'knowledge', scopeKind: 'workspace', path: '/w/$ws/knowledge' },
 ];
@@ -111,6 +113,8 @@ export function activeNavKey(pathname: string): string | null {
       case 'board':
       case 'tickets':
         return 'ws-work';
+      case 'employees':
+        return 'ws-employees';
       case 'roles':
       case 'workers':
         return 'ws-roles';

@@ -75,7 +75,7 @@ describe('addresses preserve scope', () => {
 
 describe('the registry matches the design', () => {
   it('names the workspace section Work, not Board', () => {
-    expect(V2_WORKSPACE.map((d) => d.label)).toEqual(['Chat', 'Needs you', 'Work', 'Roles', 'Knowledge']);
+    expect(V2_WORKSPACE.map((d) => d.label)).toEqual(['Chat', 'Needs you', 'Work', 'Employees', 'Roles', 'Knowledge']);
   });
 
   it('lists Everywhere above the workspaces', () => {
@@ -121,6 +121,7 @@ describe('the registry matches the design', () => {
       'ws-chat',
       'ws-needs',
       'ws-work',
+      'ws-employees',
       'ws-roles',
       'ws-knowledge',
       'ws-usage',

@@ -111,6 +111,7 @@ const v2ChatsRoute = v2GlobalRoute('/chats', 'V2ChatsPage');
 const v2ChatRoute = v2WsRouteFor('chat', 'V2ChatPage');
 const v2WsNeedsRoute = v2WsRouteFor('needs', 'V2NeedsPage');
 const v2WorkRoute = v2WsRouteFor('work', 'V2WorkPage');
+const v2EmployeesRoute = v2WsRouteFor('employees', 'V2EmployeesPage');
 const v2RolesRoute = v2WsRouteFor('roles', 'V2RolesPage');
 // The page was named Team before VS-333; V1 kept the old address resolving and V2 mirrors the
 // alias, so a `/team` link lands on Roles (VS-455).
@@ -256,6 +257,7 @@ const routeTree = rootRoute.addChildren([
         v2ChatRoute,
         v2WsNeedsRoute,
         v2WorkRoute,
+        v2EmployeesRoute,
         v2RolesRoute,
         v2TeamRedirectRoute,
         v2KnowledgeRoute,

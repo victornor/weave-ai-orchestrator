@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path';
 import { newId, nowIso } from '@weave-ai/db';
 import {
   HANDOVER_PAUSE_CODE, OcError, TERMINAL_TICKET_STATUSES, heldByHuman, landingBranchOf, projectLabel, waitingOnRuntimeLogin,
-  type Agent, type ChannelThread, type Plan, type Project, type Role, type Ticket, type TicketStatus,
+  type Agent, type Employee, type ChannelThread, type Plan, type Project, type Role, type Ticket, type TicketStatus,
 } from '@weave-ai/shared';
 import type { WorktreeProvider } from '@weave-ai/plugin-sdk';
 import type { WorkspaceContext } from '../context.js';
@@ -12,6 +12,7 @@ import { recordActivity } from '../events.js';
 import { recordHumanInputEvent, runState } from '../runs/active.js';
 import { renderHome } from './home.js';
 import { renderBrief, withDictatedNotice } from '../prompts/index.js';
+import { tx } from '../tickets/tx.js';
 import { createSessions } from '../sessions/index.js';
 import { effectiveModels, modelSettingFor, modelsFor, resolveWorkerModelId as resolveWorkerModelOption } from '../models/resolve.js';
 import { landedWorkTest, recordedMergeOf, worktreeChanges } from '../worktrees/landed.js';
@@ -163,11 +164,16 @@ export function createWorkersService(ctx: WorkspaceContext, deps: () => CoreServ
    * `takeTicketForSession` can give a session's agent the same worktree a spawned worker would get,
    * without going through `spawn()` itself (which creates a second, `kind='worker'` agent).
    */
+  function checkoutPath(home: string, agentId: string, ticketId: string): string {
+    // An employee retains prior worktrees for review, including unlanded edits.
+    return join(home, ctx.db.get('SELECT id FROM employees WHERE id=?', [agentId]) ? 'work-' + ticketId : 'work');
+  }
+
   async function provisionTicketWorktree(agentId: string, home: string, project: Project, ticket: Ticket, branch: string): Promise<{ path: string; branch: string; worktreeRowId: string }> {
     project = await withFreshEmptyClone(project);
     const { identity } = resolveWorkerGitIdentity({ project: project.workerIdentity, workspace: ctx.config.defaults.workerGitIdentity });
     const provider = providerFor(project);
-    const targetPath = join(home, 'work');
+    const targetPath = checkoutPath(home, agentId, ticket.id);
     const info = await provider.create({
       repoPath: project.clonePath, branch, base: landingBranchOf(project, ticket), targetPath,
       setupCommand: project.setupCommand ?? undefined, warmPaths: (project as unknown as { warmPaths?: string[] }).warmPaths ?? [],
@@ -212,10 +218,10 @@ export function createWorkersService(ctx: WorkspaceContext, deps: () => CoreServ
   }
 
   /** Rolls back a `provisionTicketWorktree` call (or a plain checkout on the same branch) that must not survive — same shape `spawn()`'s and `takeTicketForSession`'s failure handlers both need. */
-  async function removeTicketWorktree(home: string, project: Project, branch: string, worktreeRowId: string | null): Promise<void> {
+  async function removeTicketWorktree(path: string, project: Project, branch: string, worktreeRowId: string | null, deleteBranch = true): Promise<void> {
     try {
       const provider = providerFor(project);
-      await provider.remove({ repoPath: project.clonePath, path: join(home, 'work'), branch, deleteBranch: true, force: true, configPath: ctx.paths.wtConfig }).catch(() => undefined);
+      await provider.remove({ repoPath: project.clonePath, path, branch, deleteBranch, force: true, configPath: ctx.paths.wtConfig }).catch(() => undefined);
     } catch { /* best effort */ }
     if (worktreeRowId) ctx.db.run('DELETE FROM worktrees WHERE id = ?', [worktreeRowId]);
   }
@@ -242,7 +248,7 @@ export function createWorkersService(ctx: WorkspaceContext, deps: () => CoreServ
       const branch = agent.branch ?? (ticket ? ticketBranch(ticket) : null);
       if (!branch) throw new OcError('internal', `${agent.name} needs a worktree but has no branch to create it on`);
 
-      const targetPath = join(agent.homePath, 'work');
+      const targetPath = agent.worktreePath ?? (ticket ? checkoutPath(agent.homePath, agentId, ticket.id) : join(agent.homePath, 'work'));
       const { identity } = resolveWorkerGitIdentity({ project: project.workerIdentity, workspace: ctx.config.defaults.workerGitIdentity });
       const provider = providerFor(project);
       const info = await provider.create({
@@ -253,7 +259,7 @@ export function createWorkersService(ctx: WorkspaceContext, deps: () => CoreServ
       await configureGitWorktreeIdentity(project.clonePath, info.path, identity);
       const resolvedBranch = info.branch || branch;
       const now = nowIso();
-      const existing = ctx.db.get<{ id: string }>('SELECT id FROM worktrees WHERE agent_id = ? ORDER BY created_at DESC LIMIT 1', [agentId]);
+      const existing = ctx.db.get<{ id: string }>('SELECT id FROM worktrees WHERE agent_id = ? AND ticket_id IS ? ORDER BY created_at DESC LIMIT 1', [agentId, ticket?.id ?? null]);
       if (existing) ctx.db.update('worktrees', existing.id, { path: info.path, branch: resolvedBranch, status: 'active', provider: provider.id, lastVerifiedAt: now });
       else {
         ctx.db.insert('worktrees', {
@@ -329,7 +335,7 @@ export function createWorkersService(ctx: WorkspaceContext, deps: () => CoreServ
     } catch (e) {
       // Roll back the row, the home and the worktree; nothing half-created is left behind.
       log.error({ err: String(e), ticketId: ticket.id }, 'worker spawn failed; rolling back');
-      if (!opts.noWorktree) await removeTicketWorktree(home, project, branch, worktreeRowId);
+      if (!opts.noWorktree) await removeTicketWorktree(join(home, 'work'), project, branch, worktreeRowId);
       ctx.db.run('DELETE FROM wakeups WHERE agent_id = ?', [id]);
       ctx.db.run('DELETE FROM agent_sessions WHERE agent_id = ?', [id]);
       ctx.db.run('UPDATE tickets SET worker_id = NULL WHERE worker_id = ?', [id]);
@@ -564,37 +570,41 @@ export function createWorkersService(ctx: WorkspaceContext, deps: () => CoreServ
       if (session.ticketId) throw new OcError('wrong_status', `session ${sessionId} already holds a ticket ${session.ticketId}`);
       if (!session.roleId || !session.projectId) throw new OcError('internal', `session ${sessionId} has no role or project`);
 
-      // VS-495: `supervisor.spawnPending()` sweeps every tick for a ticket with `assignee_role_id`
-      // set and `worker_id` NULL, and its `liveWorkerFor()` guard only recognises `kind='worker'`
-      // agents — invisible to this session. Assigning the role and binding `worker_id` must happen
-      // synchronously, with no `await` between them, or that sweep can spawn a competing transient
-      // worker on this exact ticket before this function reaches the `await` below. `tickets.create`
-      // and `tickets.assign` are both plain synchronous DB calls (`tx()`), so this is safe as written
-      // — do not introduce an `await` between either of them and the `worker_id` UPDATE.
-      let ticket: Ticket;
-      if ('ticketId' in input) {
-        ticket = ticketOf(input.ticketId);
-        if (ticket.workerId) throw new OcError('conflict', `ticket ${ticket.identifier} already has a worker`);
-        if (ticket.assigneeRoleId && ticket.assigneeRoleId !== session.roleId) {
-          throw new OcError('validation', `ticket ${ticket.identifier} is assigned to a different role`, { roleId: ticket.assigneeRoleId });
-        }
-        if (!ticket.assigneeRoleId) ticket = deps().tickets.assign(actor, ticket.id, session.roleId);
-        ctx.db.run('UPDATE tickets SET worker_id = ?, updated_at = ? WHERE id = ?', [session.id, nowIso(), ticket.id]);
-      } else {
-        ticket = deps().tickets.create(actor, { ...input, assigneeRoleId: session.roleId });
-        ctx.db.run('UPDATE tickets SET worker_id = ?, updated_at = ? WHERE id = ?', [session.id, nowIso(), ticket.id]);
-      }
-      // Everything from here on may freely `await` — the ticket is already bound to this session's
-      // agent id, so `spawnPending()`'s own `worker_id IS NULL` filter already excludes it.
-      ticket = ticketOf(ticket.id);
-
       const role = ctx.db.get<Role>('SELECT * FROM roles WHERE id = ?', [session.roleId]);
       if (!role) throw new OcError('not_found', `role ${session.roleId} not found`);
       const project = projectOf(session.projectId);
-      const branch = ticketBranch(ticket);
-      // VS-636: record the branch before provisioning, so a take-ticket cut off by a restart is
-      // recognisable as an agent that owes a checkout and the boot sweep can finish it.
-      ctx.db.update('agents', session.id, { ticketId: ticket.id, branch, updatedAt: nowIso() });
+      const employee = ctx.db.get<Employee>('SELECT * FROM employees WHERE id = ?', [session.id]);
+      if (employee && (employee.state !== 'active' || role.status !== 'active' || employee.profile.tickets !== 'implement')) {
+        throw new OcError('forbidden', 'This employee cannot implement tickets.');
+      }
+
+      // Reserve both sides together. No observer sees an assigned role without an owner,
+      // and the boot sweep has a branch to repair if we stop before checkout (VS-636).
+      const { ticket, previous, branch } = tx(ctx.db, () => {
+        let previous: Ticket | null = null;
+        let ticket: Ticket;
+        if ('ticketId' in input) {
+          previous = ticketOf(input.ticketId);
+          if (previous.projectId && previous.projectId !== project.id) throw new OcError('forbidden', 'Ticket belongs to another project');
+          if (previous.workerId) throw new OcError('conflict', `ticket ${previous.identifier} already has a worker`);
+          if (previous.assigneeRoleId && previous.assigneeRoleId !== role.id) {
+            throw new OcError('validation', `ticket ${previous.identifier} is assigned to a different role`, { roleId: previous.assigneeRoleId });
+          }
+          if (employee && (previous.projectId !== project.id || !['backlog', 'todo'].includes(previous.status) || previous.assigneeHuman)) {
+            throw new OcError('conflict', 'Choose an available backlog or todo ticket in this project.');
+          }
+          const option = previous.workerModelId ?? session.workerModelId ?? undefined;
+          ticket = deps().tickets.assign(actor, previous.id, role.id, option, session.id);
+        } else {
+          if (employee && (input.autoMerge || input.blockedBy?.length || (input.projectId && input.projectId !== project.id))) {
+            throw new OcError('validation', 'Choose unblocked work in this project with ordinary approval gates.');
+          }
+          ticket = deps().tickets.create(actor, { ...input, projectId: project.id, assigneeRoleId: role.id }, session.id);
+        }
+        const branch = ticketBranch(ticket);
+        ctx.db.update('agents', session.id, { ticketId: ticket.id, branch, updatedAt: nowIso() });
+        return { ticket, previous, branch };
+      });
 
       let worktreeRowId: string | null = null;
       try {
@@ -611,9 +621,22 @@ export function createWorkersService(ctx: WorkspaceContext, deps: () => CoreServ
         deps().wake.enqueue(session.id, { source: 'ticket_assigned', reason: `${ticket.identifier}: ${ticket.title}`, payload: { ticketId: ticket.id }, requestedBy: actor });
       } catch (e) {
         log.error({ err: String(e), ticketId: ticket.id, sessionId }, 'session take-ticket failed; rolling back');
-        await removeTicketWorktree(session.homePath, project, branch, worktreeRowId);
-        ctx.db.run('UPDATE tickets SET worker_id = NULL, updated_at = ? WHERE id = ?', [nowIso(), ticket.id]);
-        ctx.db.update('agents', session.id, { ticketId: null, worktreePath: null, branch: null, updatedAt: nowIso() });
+        const path = checkoutPath(session.homePath, session.id, ticket.id);
+        // Keep employee branches for review, including any commits from an earlier attempt.
+        await removeTicketWorktree(path, project, branch, worktreeRowId, !employee);
+        tx(ctx.db, () => {
+          if (employee) {
+            const model = previous ? previous.workerModelId : ticket.workerModelId;
+            ctx.db.run(
+              'UPDATE tickets SET worker_id = NULL, assignee_role_id = ?, status = ?, worker_model_id = ?, updated_at = ? WHERE id = ? AND worker_id = ?',
+              [previous?.assigneeRoleId ?? null, previous?.status ?? 'backlog', model ?? null, nowIso(), ticket.id, session.id],
+            );
+            ctx.events.emit('ticket.updated', 'ticket', ticket.id, ticketOf(ticket.id));
+          } else {
+            ctx.db.run('UPDATE tickets SET worker_id = NULL, updated_at = ? WHERE id = ?', [nowIso(), ticket.id]);
+          }
+          ctx.db.update('agents', session.id, { ticketId: null, worktreePath: null, branch: null, updatedAt: nowIso() });
+        });
         throw e instanceof OcError ? e : new OcError('internal', `session take-ticket failed: ${String(e)}`);
       }
 

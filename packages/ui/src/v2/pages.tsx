@@ -18,6 +18,7 @@ import { V2Scheduled } from './scheduled/V2Scheduled';
 // VS-345: Needs you is a real screen, not a placeholder; its module owns the page component.
 export { V2NeedsPage } from './NeedsYouPage';
 // VS-351: Roles is a real screen; its module owns the page component.
+export { V2EmployeesPage } from './EmployeesPage';
 export { V2RolesPage } from './RolesPage';
 // VS-349: Chat is a real screen; its module owns the page component and the split layout.
 export { V2ChatPage } from './ChatPage';

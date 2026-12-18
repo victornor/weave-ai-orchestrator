@@ -4,6 +4,7 @@
  * (HANDOFF §7): narrow empty columns, no status glyph on a card or a column header, the project tag
  * top-right, and the worker role on its own bottom row under a hairline.
  */
+import { available, useEmployees, useImplement } from '../employees';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { openspecArchive, projectLabel, TICKET_KINDS, TICKET_PRIORITIES, type PlanOrigin, type Ticket, type TicketKind, type TicketPriority, type WorkerModelOption } from '@weave-ai/shared';
 import { workerPauseDetail } from '@weave-ai/render';
@@ -906,6 +907,9 @@ function NewTicketDialog({
 }): React.ReactElement {
   const projects = useProjects();
   const create = useCreateTicket();
+  const employees = useEmployees();
+  const implement = useImplement();
+  const [owner, setOwner] = useState('');
   const projectList = projects.data ?? [];
   const [projectId, setProjectId] = useState(projectList[0]?.id ?? '');
   const [kind, setKind] = useState<TicketKind>('task');
@@ -915,6 +919,10 @@ function NewTicketDialog({
 
   const submit = (): void => {
     if (!projectId || !title.trim()) return;
+    if (owner) {
+      implement.mutate({path: owner+'/implement', body: {kind,title:title.trim(),description:description.trim(),priority}}, {onSuccess:t=>{onCreated(t);onClose();}});
+      return;
+    }
     create.mutate(
       { projectId, kind, title: title.trim(), description: description.trim(), priority },
       { onSuccess: (t) => { onCreated(t); onClose(); } },
@@ -930,7 +938,7 @@ function NewTicketDialog({
           <select
             aria-label="Project"
             value={projectId}
-            onChange={(e) => setProjectId(e.target.value)}
+            onChange={(e) => { setProjectId(e.target.value); setOwner(''); }}
             className="h-8 rounded-r4 border border-line-2 bg-bg-input px-2 text-ui text-text-1"
           >
             {projectList.map((p) => (
@@ -981,6 +989,13 @@ function NewTicketDialog({
             </select>
           </label>
         </div>
+        {employees.data?.some(e=>e.projectId===projectId) && <label className="mb-2 flex flex-col gap-1">
+          <span className="text-micro text-text-3">Implementation owner</span>
+          <select className="h-8 rounded-r4 border border-line-2 bg-bg-input px-2 text-ui text-text-1" value={owner} onChange={ev=>setOwner(ev.target.value)}>
+            <option value="">Unassigned</option>
+            {employees.data.filter(e=>e.projectId===projectId).map(e=><option key={e.id} value={e.id} disabled={!available(e,projectId)}>{e.profile.name}{available(e,projectId)?'':' · unavailable'}</option>)}
+          </select>
+        </label>}
         <label className="mb-4 flex flex-col gap-1">
           <span className="text-micro text-text-3">Description</span>
           <textarea
@@ -991,12 +1006,13 @@ function NewTicketDialog({
             className="rounded-r4 border border-line-2 bg-bg-input px-2 py-1.5 text-ui text-text-1"
           />
         </label>
+        {implement.isError && <p role="alert" className="mb-2 text-meta text-failed">{implement.error.message}</p>}
         <div className="flex justify-end gap-2">
           <Button size="sm" variant="ghost" onClick={onClose}>
             Cancel
           </Button>
-          <Button size="sm" variant="primary" onClick={submit} disabled={create.isPending || !projectId || !title.trim()}>
-            Create
+          <Button size="sm" variant="primary" onClick={submit} disabled={create.isPending || implement.isPending || !projectId || !title.trim()}>
+            {owner?'Create and implement':'Create'}
           </Button>
         </div>
       </div>

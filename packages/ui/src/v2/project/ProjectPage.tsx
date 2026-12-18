@@ -63,6 +63,7 @@ export function V2ProjectScreen(): React.ReactElement {
       actions={
         <div className="flex flex-wrap items-center gap-1.5">
           <HeaderLink to="/w/$ws/work" ws={ws} search={{ project: project.id }} label="Work" />
+          <HeaderLink to="/w/$ws/employees" ws={ws} search={{ project: project.id }} label="Employees" />
           <HeaderLink to="/w/$ws/knowledge" ws={ws} search={{ project: project.id }} label="Knowledge" />
           <HeaderLink to="/w/$ws/chat" ws={ws} label="Chat" />
         </div>

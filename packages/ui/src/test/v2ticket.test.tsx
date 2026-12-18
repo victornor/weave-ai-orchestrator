@@ -7,6 +7,7 @@ import { ToastProvider } from '../components/Toast';
 import { agent, decision, project, ticket, workProduct } from './factories';
 
 const state = vi.hoisted(() => ({
+  implement: vi.fn(),
   ticket: undefined as Ticket | undefined,
   notFound: false,
   documents: [] as Array<{ key: string; revision: number; updatedAt: string }>,
@@ -49,6 +50,14 @@ vi.mock('../api/runStream', () => ({ useRunEventStream: () => ({ events: [] }) }
 
 const usage: UsageTotals = { tokensIn: 10_000, tokensOut: 8_400, tokensCached: 0, runs: 2, workerTurns: 3, durationMs: 60_000, costCents: 41, costStatus: 'reported' };
 
+vi.mock('../v2/employees', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../v2/employees')>(),
+  useEmployees: () => ({ data: [
+    { id: 'mira', projectId: 'p1', profile: {name: 'Mira', tickets: 'implement'}, state: 'active', status: 'active' },
+    { id: 'other', projectId: 'p2', profile: {name: 'Other', tickets: 'implement'}, state: 'active', status: 'active' },
+  ] }),
+  useImplement: () => ({ mutate: state.implement, isPending: false, isError: false }),
+}));
 vi.mock('../api/hooks', () => ({
   useTicket: () =>
     state.notFound
@@ -81,7 +90,7 @@ vi.mock('../api/hooks', () => ({
   useTicketUsage: () => ({ data: { total: usage, turns: [] }, isLoading: false }),
   useTicketKnowledgeUsage: () => ({ data: { hubTokens: 120, documentTokens: 30, totalTokens: 150, documents: [{ scope: 'project', projectId: 'p1', slug: 'notes', tokens: 30 }] }, isLoading: false }),
   useDecisions: () => ({ data: state.decisions }),
-  useRoles: () => ({ data: [{ id: 'r1', name: 'Engineer' } as Role] }),
+  useRoles: () => ({ data: [{ id: 'r1', projectId: 'p1', name: 'Engineer' } as Role] }),
   usePatchTicket: () => ({ mutate: state.patch, isPending: false }),
   useRetryTicket: () => ({ mutate: state.retry, isPending: false }),
   useCancelTicket: () => ({ mutate: state.cancel, isPending: false, isError: Boolean(state.cancelError), error: state.cancelError }),
@@ -290,6 +299,16 @@ describe('V2 ticket actions', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Discard work' }));
     fireEvent.click(screen.getByRole('button', { name: 'Confirm discard' }));
     expect(state.discard).toHaveBeenCalledWith({ id: 'tk_42' }, expect.anything());
+  });
+
+  it('claims an available backlog ticket through the employee path', () => {
+    state.ticket = ticket({id:'tk_42', projectId:'p1', status:'backlog', workerId:null, assigneeRoleId:null, assigneeHuman:false});
+    renderScreen();
+    fireEvent.click(screen.getByRole('button',{name:'Actions'}));
+    fireEvent.change(screen.getByLabelText('Employee'),{target:{value:'mira'}});
+    fireEvent.click(screen.getByRole('button',{name:'Implement'}));
+    expect(state.implement).toHaveBeenCalledWith({path:'mira/implement',body:{ticketId:'tk_42'}},expect.anything());
+    expect(state.assign).not.toHaveBeenCalled();
   });
 
   it('reaches reassign and blockers', () => {

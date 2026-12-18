@@ -57,6 +57,19 @@ A role's allowed servers are its `mcpServers` list (`PATCH /roles/:id`), the wea
 `POST /channels/telegram/pending/:externalUserId/approve` → `{ allowedUserIds: number[] }` — adds the id to the allowlist, clears its pending row, and restarts the Telegram channel so their next message is accepted, no daemon restart. Approving an id already on the allowlist is a no-op that still returns the current list.
 `POST /channels/telegram/allow-all/disable` → `{ ok: true }` — turns off a workspace's `allowAll` grandfathering (VS-125) in favour of the allowlist, and restarts the channel. There is no route that turns `allowAll` on; it can only ever be true for a workspace that already had it set before VS-135.
 
+### Project employees
+
+The workspace operator API uses the following paths under `/api/w/:ws`. See [Project employees](EMPLOYEES.md) for scheduling and authority.
+
+- `GET /employees` returns the non-retired employee views with duties, recent tickets and activity. No bot token is returned.
+- `POST /employees/new/settings` hires with `{projectId,profile,workerModelId?,employeeModel?,mcpServers?,token?}`. Use an individual `employeeModel` with `{runtime,model,effort?}` or a saved `workerModelId`. Set both to null for workspace defaults. Profile fields include name, position, instructions, personality, timezone, tickets, manageDuties, owner and group. Telegram IDs are strings.
+- `POST /employees/:id/settings` replaces the profile. Omit the token to keep it or supply `disconnect:true` to remove it.
+- `POST /employees/:id/state` accepts `{state}` with active, paused or retired.
+- `POST /employees/:id/duties` accepts `{id?,spec}`. A spec has instruction, cadence (interval, daily, weekly, monthly), minutes, time, day, enabled and optional probe.
+- `POST /employees/:id/duties/:duty/run` requests a check. `POST /employees/:id/duties/:duty/remove` deletes the duty.
+- `POST /employees/:id/implement` claims an existing ticket with `{ticketId}` or creates and claims with `{title,kind?,description?,priority?}`. Returns the ticket.
+- Employee sessions use `weave_employee_project`, `weave_employee_playbook`, `weave_employee_duties`, `weave_ticket_create` and `weave_session_take_ticket`. Project, role and worker identity come from the authenticated session.
+
 ### Scheduled tasks (routines)
 Human-facing name is **Scheduled tasks**; HTTP/CLI/MCP identifiers stay `routines` / `routine` (VS-220). Recurring alarms that wake the weaver with an instruction via the existing wake queue. Default action is `report` (look, then reply); `file_work` is the only filing licence. Cap `maxTicketsPerFire` ≤ 8 (defaults 0 / 3).
 

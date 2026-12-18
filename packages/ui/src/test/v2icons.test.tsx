@@ -11,6 +11,7 @@ const EXPECTED: Record<V2GlyphName, string> = {
   needs: 'inbox',
   live: 'activity',
   work: 'kanban',
+  employees: 'contact-round',
   roles: 'users',
   knowledge: 'book-open',
   runs: 'list',

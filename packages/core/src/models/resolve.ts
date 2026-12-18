@@ -86,10 +86,12 @@ export function modelSettingFor(
    * session has no ticket, so its own option is what decides its runtime, model and effort; the
    * session's ticket (once it takes one) still wins when it names an option.
    */
-  session?: { workerModelId?: string | null } | null,
+  session?: { workerModelId?: string | null; employeeModel?: ModelSetting | null } | null,
 ): ModelSetting {
   const models = config.models;
   if (kind === 'weaver' || kind === 'planner') return models.weaver;
+  // An employee keeps the assigned CLI through personal ticket work.
+  if (kind === 'session' && session?.employeeModel) return session.employeeModel;
   const id = ticket?.workerModelId ?? session?.workerModelId;
   if (id) {
     const opt = (models.workerOptions ?? []).find((o) => o.id === id);

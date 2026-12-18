@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { COMMON_TOOLS, WEAVER_TOOLS, WORKER_ONLY_TOOLS, PLANNER_TOOLS, HUMAN_REPLY_TOOL, isHumanReplyToolEvent } from './tools.js';
+import { COMMON_TOOLS, WEAVER_TOOLS, WORKER_ONLY_TOOLS, SESSION_ONLY_TOOLS, PLANNER_TOOLS, HUMAN_REPLY_TOOL, isHumanReplyToolEvent } from './tools.js';
 import {
   ROADMAP_STATUSES,
   ROADMAP_BLOCK_STATUSES,
@@ -162,7 +162,7 @@ describe('isHumanReplyToolEvent', () => {
 });
 
 describe('agent-facing prose names only registered tools (VS-260)', () => {
-  const registered = new Set<string>([...COMMON_TOOLS, ...WEAVER_TOOLS, ...WORKER_ONLY_TOOLS, ...PLANNER_TOOLS, HUMAN_REPLY_TOOL]);
+  const registered = new Set<string>([...COMMON_TOOLS, ...WEAVER_TOOLS, ...WORKER_ONLY_TOOLS, ...SESSION_ONLY_TOOLS, ...PLANNER_TOOLS, HUMAN_REPLY_TOOL]);
   const repoRoot = fileURLToPath(new URL('../../../', import.meta.url));
   /**
    * `ac_`-prefixed identifiers that are deliberately not tool names (VS-260): the tmux pane option

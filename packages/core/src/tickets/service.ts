@@ -1146,7 +1146,10 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
   }
 
   const service: TicketsService = {
-    create(actor, input: TicketCreateInput) {
+    create(actor, input: TicketCreateInput, sessionId?: string) {
+      if (input.assigneeRoleId && !sessionId && db.get('SELECT id FROM employees WHERE role_id = ?', [input.assigneeRoleId])) {
+        throw new OcError('validation', 'Choose Implement on the employee page to reserve this ticket for an employee.');
+      }
       if (input.projectId) {
         // Accept a project slug as well as its id.
         let resolved: string | null = null;
@@ -1186,7 +1189,7 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
           db.insert('tickets', {
             id, workspaceId: ws, projectId: input.projectId ?? null, number, identifier, kind: input.kind, title: input.title,
             description: input.description ?? '', summary: input.summary ?? null, status, priority: input.priority ?? 'medium', autoMerge: input.autoMerge ?? false,
-            assigneeRoleId: input.assigneeRoleId ?? null, assigneeHuman: false, interactiveSession: input.interactiveSession ?? false, landingBranch: input.landingBranch ?? null, workerModelId, parentId: input.parentId ?? null,
+            workerId: sessionId ?? null, assigneeRoleId: input.assigneeRoleId ?? null, assigneeHuman: false, interactiveSession: input.interactiveSession ?? false, landingBranch: input.landingBranch ?? null, workerModelId, parentId: input.parentId ?? null,
             createdByKind: actor.kind, createdById: actor.id, createdRunId: actor.runId ?? null, originKind: input.originKind ?? null,
             originFingerprint: input.originFingerprint ?? null, blockedTransitionAt: openBlockers.length ? now : null,
             createdAt: now, updatedAt: now,
@@ -1252,8 +1255,10 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
       });
     },
 
-    assign(actor, id, roleId, workerModelId) {
+    assign(actor, id, roleId, workerModelId, sessionId) {
       const t = get(id);
+      if (t.workerId && db.get('SELECT id FROM employees WHERE id = ?', [t.workerId])) throw new OcError('conflict', 'This ticket is already owned by an employee.');
+      if (roleId && !sessionId && db.get('SELECT id FROM employees WHERE role_id = ?', [roleId])) throw new OcError('validation', 'Use Implement on the employee page to claim this ticket.');
       // VS-668: a ticket created before creation derived its project can be corrected by assigning
       // the role it is meant for; a role is always project-scoped, so assignment implies the project.
       let adoptedProjectId: string | null = null;
@@ -1270,6 +1275,7 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
       const resolvedModelId = workerModelId === undefined ? undefined : resolveWorkerModelId(workerModelId);
       return tx(db, () => {
         const patch: Record<string, unknown> = { assigneeRoleId: roleId, assigneeHuman: false };
+        if (sessionId) patch.workerId = sessionId;
         if (adoptedProjectId) patch.projectId = adoptedProjectId;
         if (roleId && t.status === 'backlog') patch.status = 'todo';
         if (!roleId) patch.workerId = null;

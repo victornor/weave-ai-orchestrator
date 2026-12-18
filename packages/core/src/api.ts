@@ -17,11 +17,11 @@ export interface TicketCreateInput { projectId?: string | null; kind: S.TicketKi
 export interface TicketFilter { projectId?: string; status?: S.TicketStatus[]; kind?: S.TicketKind[]; roleId?: string; workerId?: string; search?: string; limit?: number; offset?: number; includeTerminal?: boolean; sort?: 'number' | 'finished'; /** `label` blanks `description` (VS-227 chat labels). */ fields?: 'label' }
 export interface TransitionInput { to: S.TicketStatus; note?: string; unblock?: { owner: 'weaver' | 'human'; action: string }; blockedBy?: string[] }
 export interface TicketsService {
-  create(actor: Actor, input: TicketCreateInput): S.Ticket;
+  create(actor: Actor, input: TicketCreateInput, sessionId?: string): S.Ticket;
   get(id: string): S.Ticket;                      // id or identifier
   list(filter?: TicketFilter): Page<S.Ticket>;
   update(actor: Actor, id: string, patch: Partial<Pick<S.Ticket, 'title' | 'description' | 'summary' | 'priority' | 'autoMerge' | 'parentId' | 'projectId'>>): S.Ticket;
-  assign(actor: Actor, id: string, roleId: string | null, workerModelId?: string | null): S.Ticket;
+  assign(actor: Actor, id: string, roleId: string | null, workerModelId?: string | null, sessionId?: string): S.Ticket;
   /**
    * The one post-spawn write of `workerModelId`: answering a usage-limit retry card with a catalog
    * option that was on that card (VS-238). Not on HTTP, MCP, create, or assign.

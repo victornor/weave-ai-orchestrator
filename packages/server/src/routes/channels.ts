@@ -37,6 +37,7 @@ export function channelRoutes(): Hono<AppEnv> {
       const message = e instanceof Error ? e.message : 'Telegram rejected the token';
       throw new OcError('validation', message);
     }
+    if (ws.ctx.db.get('SELECT id FROM employees WHERE bot_id=?', [String(me.id)])) throw new OcError('conflict', 'This bot already belongs to an employee.');
     ws.services.secrets.put(c.get('actor'), { name: TELEGRAM_BOT_TOKEN_SECRET_NAME, envVarName: TELEGRAM_BOT_TOKEN_ENV_VAR_NAME, scope: 'workspace' }, token);
     ws.channels?.setTelegramBotUsername(me.username ?? null);
     await ws.channels?.restartChannel('telegram');

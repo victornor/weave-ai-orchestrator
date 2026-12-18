@@ -297,7 +297,9 @@ export function WorkerBody({ workerId }: { workerId: string }): React.ReactEleme
               Session
             </Button>
           )}
-          {isSession && configuredOptions.length > 0 ? (
+          {isSession && agent.employeeModel ? (
+            <span className="ac-mono text-micro text-text-3">{[agent.employeeModel.runtime, agent.employeeModel.model, agent.employeeModel.effort].filter(Boolean).join(' · ')}</span>
+          ) : isSession && configuredOptions.length > 0 ? (
             <label className="flex items-center gap-1.5 text-micro text-text-3">
               <span className="ac-label">Option</span>
               <select

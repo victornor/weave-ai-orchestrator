@@ -13,6 +13,7 @@ import { A, useGo, useSearchParams } from '../../app/link';
 import { useWs } from '../../api/context';
 import { Tabs } from '../../components/Tabs';
 import { StatusGlyph, Badge } from '../../components/StatusGlyph';
+import { available, useEmployees, useImplement } from '../employees';
 import { Button } from '../../components/Button';
 import { Markdown } from '../../components/Markdown';
 import { DecisionCard } from '../../components/DecisionCard';
@@ -283,6 +284,10 @@ function TicketActionsMenu({ ticket, blockers }: { ticket: Ticket; blockers: Tic
   const cancel = useCancelTicket();
   const discard = useDiscardTicket();
   const assign = useAssignTicket();
+  const employees = useEmployees();
+  const implement = useImplement();
+  const [employeeId, setEmployeeId] = useState('');
+  const choices = employees.data?.filter(e=>available(e,ticket.projectId)) ?? [];
   const setBlockers = useSetTicketBlockers();
   const roles = useRoles();
   const [reason, setReason] = useState('');
@@ -321,17 +326,25 @@ function TicketActionsMenu({ ticket, blockers }: { ticket: Ticket; blockers: Tic
               className="h-7 min-w-0 flex-1 rounded-r4 border border-line-2 bg-bg-input px-1.5 text-micro text-text-1"
             >
               <option value="">role…</option>
-              {(roles.data ?? []).map((r) => (
+              {(roles.data ?? []).filter(r=>r.projectId===ticket.projectId&&!employees.data?.some(e=>e.roleId===r.id)).map((r) => (
                 <option key={r.id} value={r.id}>
                   {r.name}
                 </option>
               ))}
             </select>
-            <Button size="sm" variant="secondary" disabled={!roleId || assign.isPending} onClick={() => assign.mutate({ id: ticket.id, roleId })}>
+            <Button size="sm" variant="secondary" disabled={!roleId || assign.isPending || employees.data?.some(e=>e.id===ticket.workerId)} onClick={() => assign.mutate({ id: ticket.id, roleId })}>
               Assign
             </Button>
           </div>
 
+          {!ticket.workerId && !ticket.assigneeRoleId && !ticket.assigneeHuman && ['backlog','todo'].includes(ticket.status) && choices.length>0 && <div className="flex items-center gap-1.5">
+            <select aria-label="Employee" className="h-7 min-w-0 flex-1 rounded-r4 border border-line-2 bg-bg-input px-1.5 text-micro text-text-1" value={employeeId} onChange={ev=>setEmployeeId(ev.target.value)}>
+              <option value="">Employee…</option>
+              {choices.map(e=><option key={e.id} value={e.id}>{e.profile.name}</option>)}
+            </select>
+            <Button size="sm" disabled={!employeeId||implement.isPending} onClick={()=>implement.mutate({path:employeeId+'/implement',body:{ticketId:ticket.id}},{onSuccess:()=>setOpen(false)})}>Implement</Button>
+          </div>}
+          {implement.isError && <p role="alert" className="text-micro text-failed">{implement.error.message}</p>}
           <button
             type="button"
             disabled={blockers.length === 0 || setBlockers.isPending}

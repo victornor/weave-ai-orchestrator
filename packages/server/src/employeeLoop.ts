@@ -1,4 +1,4 @@
-import { TelegramClient } from '@weave-ai/channel-telegram';
+import { TelegramClient, isParseError, toMarkdownV2, type MappedError } from '@weave-ai/channel-telegram';
 import { measure } from './employeeMonitor.js';
 import {
   flattenWakes,
@@ -377,11 +377,18 @@ export class EmployeeLoop {
     ]);
     if (!row || ![e.profile.owner, e.profile.group].includes(row.chat)) return;
     try {
-      await client.call(
-        'sendMessage',
-        { chat_id: row.chat, text: row.body, ...(row.topic ? { message_thread_id: row.topic } : {}) },
-        { signal: this.stopSignal.signal },
-      );
+      const routing = { chat_id: row.chat, ...(row.topic ? { message_thread_id: row.topic } : {}) };
+      const options = { signal: this.stopSignal.signal };
+      try {
+        await client.call('sendMessage', {
+          ...routing, text: toMarkdownV2(row.body), parse_mode: 'MarkdownV2',
+        }, options);
+      } catch (error) {
+        // A parse rejection guarantees the first attempt didn't post a message.
+        const mapped = error as MappedError;
+        if (!isParseError(mapped.status, mapped.message)) throw error;
+        await client.call('sendMessage', { ...routing, text: row.body }, options);
+      }
       db.update('employee_delivery', row.id, { sentAt: nowIso(), nextAt: null });
     } catch {
       if (!this.current(e)) return;

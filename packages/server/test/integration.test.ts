@@ -254,6 +254,43 @@ describe('real core services over HTTP', () => {
     expect(services.tickets.get(ticket.id).status).toBe('merging');
   });
 
+  it('preserves employee scope through signed MCP discovery, duty registration and ticket guards', async () => {
+    const { deps, harness } = boot();
+    const app = createApp(deps);
+    const base = `http://127.0.0.1/api/w/${harness.workspaceId}`;
+    const hired = await app.request(base + '/employees/new/settings', {
+      method: 'POST', headers: H, body: JSON.stringify({
+        projectId: harness.projectId, profile: { name: 'Mira', position: 'Ops', instructions: 'Monitor exports' },
+      }),
+    });
+    expect(hired.status).toBe(200);
+    const e = await hired.json();
+    const token = await signRunToken(runTokenSecret(harness.ctx.db), {
+      workspaceId: harness.workspaceId, runId: 'run_employee', agentId: e.id, agentKind: 'session',
+      projectId: harness.projectId, ticketId: null, roleId: e.roleId, planId: null,
+    });
+    const headers = { ...H, authorization: 'Bearer ' + token, accept: 'application/json, text/event-stream' };
+    const rpc = async (method: string, params: unknown) => {
+      const res = await app.request('http://127.0.0.1/mcp/runs/run_employee', {
+        method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()).result;
+    };
+    const names = (await rpc('tools/list', {})).tools.map((t: {name: string}) => t.name);
+    expect(names.filter((n: string) => n.startsWith('weave_employee_'))).toHaveLength(6);
+    expect(names).not.toContain('weave_session_take_ticket');
+    const call = (name: string, args: unknown) => rpc('tools/call', { name, arguments: args });
+    const duty = await call('weave_employee_duties', { spec: { instruction: 'Report', cadence: 'daily' } });
+    expect(duty.structuredContent.ok).toBe(true);
+    expect((await call('weave_employee_duties', {})).structuredContent.data[0].id).toBe(duty.structuredContent.data.id);
+    expect((await call('weave_employee_assets', {name:'reports/baseline.md',content:'Baseline'})).structuredContent.ok).toBe(true);
+    expect((await call('weave_employee_operations', {})).structuredContent.data.assets[0].name).toBe('reports/baseline.md');
+    expect((await call('weave_session_take_ticket', {title:'Forbidden',kind:'task'})).isError).toBe(true);
+    const rest = await app.request(base + '/agent/tools', { headers });
+    expect((await rest.json()).map((t: {name:string}) => t.name)).toEqual(names);
+  });
+
   it('serves an agent tool call backed by real services', async () => {
     const { deps, harness } = boot();
     const app = createApp(deps);

@@ -74,7 +74,8 @@ export function peekWorkspaceId(token: string): string | null {
 export async function verifyRunToken(secret: Uint8Array, token: string): Promise<RunTokenClaims> {
   try {
     const { payload } = await jwtVerify(strip(token), secret, { issuer: 'weave-ai', audience: 'run' });
-    const kind: AgentKind = payload.kind === 'weaver' ? 'weaver' : payload.kind === 'planner' ? 'planner' : 'worker';
+    const kind: AgentKind = payload.kind === 'weaver' || payload.kind === 'planner' || payload.kind === 'session'
+      ? payload.kind : 'worker';
     if (typeof payload.wid !== 'string' || typeof payload.rid !== 'string' || typeof payload.aid !== 'string') {
       throw new OcError('unauthorized', 'run token missing claims');
     }

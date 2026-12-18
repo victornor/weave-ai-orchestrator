@@ -173,7 +173,7 @@ export function employeeRoutes() {
         payload: {
           threadId: e.threadId,
           employeeTask:
-            'Introduce yourself. Inspect the assigned project and available interfaces read-only. If the Services plugin is available, check services_list for relevant services. Report what you verified, access gaps and proposed duties. Do not modify systems.',
+            'Introduce yourself. Inspect the assigned project and available interfaces read-only. The Services registry is optional. If services_list is present, check it for relevant services. Report what you verified, access gaps and proposed duties. Do not modify systems.',
         },
       });
     return c.json(employeeView(ctx, s, e));

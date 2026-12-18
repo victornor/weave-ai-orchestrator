@@ -162,6 +162,24 @@ it('hires into a real workspace, stores no visible bot token, alerts only on hea
     expect(actions).toHaveLength(3);
     await services.threads.outbound({ kind: 'agent', id: e.id }, e.threadId, 'All clear', { replyToMessageId: msg.id });
     expect(db.get("SELECT chat,topic FROM employee_delivery WHERE body='All clear'")).toEqual({ chat: '-100', topic: 7 });
+    const sent: Record<string, unknown>[] = [];
+    vi.stubGlobal('fetch', async (url: string, opts: RequestInit) => {
+      if (!url.endsWith('sendMessage')) return Response.json({ ok: true, result: [] });
+      sent.push(JSON.parse(String(opts.body)));
+      if (sent.length === 2) return Response.json({ok:false, description:"Bad Request: can't parse entities"},{status:400});
+      return Response.json({ok:true,result:{}});
+    });
+    const deliver = async () => {
+      await services.threads.outbound({ kind: 'agent', id: e.id }, e.threadId, '**Daily**: 12.5% `a_b`', { replyToMessageId: msg.id });
+      loop.tick();
+      await new Promise((resolve) => setImmediate(resolve));
+    };
+    db.run('UPDATE employee_delivery SET next_at=NULL');
+    await deliver();
+    expect(sent[0]).toEqual({ chat_id: '-100', message_thread_id: 7, text: '*Daily*: 12\\.5% `a_b`', parse_mode: 'MarkdownV2' });
+    await deliver();
+    expect(sent).toHaveLength(3);
+    expect(sent[2]).toEqual({chat_id:'-100',message_thread_id:7,text:'**Daily**: 12.5% `a_b`'});
     expect((await post(e.id + '/state', { state: 'paused' })).status).toBe(200);
     expect(services.workers.get(e.id).status).toBe('paused');
   } finally {

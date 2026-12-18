@@ -1000,7 +1000,7 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: 'weave_employee_duties', scope: 'session', input: z.object({ id:z.string().optional(), spec:DutySpec.optional() }),
-    description: 'Project employees only. Omit spec to list your duties. Give a full spec to create, or include id to replace your duty. Set enabled false to pause. Local time HH:mm, Monday=1, monthly day clamps to month end. Use approved HTTP targets or approved scripts for deterministic checks. Numeric compare is an alert condition. sustain, cooldown, escalate are minutes. landing needs recorded project merge. webhook needs an owner-issued key. once needs UTC at.',
+    description: 'Project employees only. Recurring schedules are built in and work without the Services plugin. Omit spec to list and verify saved duties. Give a full spec to create, or include id to replace your duty. Set enabled false to pause. Local time HH:mm, Monday=1, monthly day clamps to month end. Use approved HTTP targets or approved scripts for deterministic checks. Numeric compare is an alert condition. sustain, cooldown, escalate are minutes. landing needs recorded project merge. webhook needs an owner-issued key. once needs UTC at.',
     handler: (ctx,i)=>{
       const e=employee(ctx.ws.ctx,requireOwnSession(ctx));
       if(!i.spec)return ctx.ws.ctx.db.all('SELECT * FROM employee_duties WHERE employee_id=?',[e.id]);

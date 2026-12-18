@@ -6,7 +6,6 @@ import type { Agent, Decision, PlanOrigin, Project, Run, Ticket, WorkerActivityS
 import { agent, decision, project, ticket } from './factories';
 
 const state = vi.hoisted(() => ({
-  implement: vi.fn(),
   active: [] as Ticket[],
   finished: [] as Ticket[],
   projects: [] as Project[],
@@ -74,14 +73,6 @@ vi.mock('../app/link', () => ({
   ),
   useGo: () => state.go,
   useSearchParams: () => state.search,
-}));
-vi.mock('../v2/employees', async (importOriginal) => ({
-  ...await importOriginal<typeof import('../v2/employees')>(),
-  useEmployees: () => ({ data: [
-    { id: 'mira', projectId: 'p1', profile: {name: 'Mira', tickets: 'implement'}, state: 'active', status: 'active' },
-    { id: 'other', projectId: 'p2', profile: {name: 'Other', tickets: 'implement'}, state: 'active', status: 'active' },
-  ] }),
-  useImplement: () => ({ mutate: state.implement, isPending: false, isError: false }),
 }));
 vi.mock('../api/hooks', () => ({
   useTickets: (params: Record<string, unknown> = {}, opts: { enabled?: boolean } = {}) => {
@@ -498,18 +489,6 @@ describe('V2 Work plan origin (VS-550)', () => {
 });
 
 describe('V2 Work new ticket', () => {
-  it('creates directly for an employee without filing a second ticket', () => {
-    render(<V2WorkScreen />);
-    fireEvent.click(screen.getByRole('button', { name: 'New ticket' }));
-    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Repair pipeline' } });
-    const owner = screen.getByLabelText('Implementation owner');
-    expect(within(owner).queryByText('Other')).toBeNull();
-    fireEvent.change(owner, { target: { value: 'mira' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Create and implement' }));
-    expect(state.implement).toHaveBeenCalledWith({path:'mira/implement', body:expect.objectContaining({title:'Repair pipeline'})},expect.anything());
-    expect(state.createTicket).not.toHaveBeenCalled();
-  });
-
   it('creates a ticket through the existing endpoint', () => {
     render(<V2WorkScreen />);
     fireEvent.click(screen.getByRole('button', { name: 'New ticket' }));

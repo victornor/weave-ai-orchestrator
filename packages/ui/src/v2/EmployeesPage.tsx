@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react';
-import { projectLabel, type EmployeeView, type EmployeeDuty, type Project } from '@weave-ai/shared';
+import { projectLabel, type EmployeeView, type EmployeeAsset, type EmployeeDuty, type Project } from '@weave-ai/shared';
 import { ModelControls } from './settings/sections/Models';
 import type { ModelSetting } from '../api/types';
 import { useProjects, useModels, useMcpServers, useRuntimes } from '../api/hooks';
@@ -62,7 +62,7 @@ function Profile({
               projectId,
               mcpServers: servers.data?.servers.length ? f.getAll('server') : undefined,
               workerModelId: custom ? null : workerModelId || null,
-              employeeModel: custom ? {runtime: custom.runtime, model: custom.model, effort: custom.effort} : null,
+              employeeModel: custom ? { runtime: custom.runtime, model: custom.model, effort: custom.effort } : null,
               token,
               disconnect: !!disconnect,
               profile: { ...rest, manageDuties: f.has('manageDuties') },
@@ -90,16 +90,21 @@ function Profile({
           </select>
         </Field>
         <Field label="Model configuration">
-          <select className={field} name="workerModelId" value={custom ? '__custom' : preset} onChange={(event) => {
-            const id = event.target.value;
-            if (id === '__custom') {
-              const setting = models.data?.workerOptions?.find(o => o.id === preset) ?? models.data?.workers;
-              setCustom({runtime:setting?.runtime ?? 'codex', model:setting?.model ?? null, effort:setting?.effort});
-            } else {
-              setCustom(null);
-              setPreset(id);
-            }
-          }}>
+          <select
+            className={field}
+            name="workerModelId"
+            value={custom ? '__custom' : preset}
+            onChange={(event) => {
+              const id = event.target.value;
+              if (id === '__custom') {
+                const setting = models.data?.workerOptions?.find((o) => o.id === preset) ?? models.data?.workers;
+                setCustom({ runtime: setting?.runtime ?? 'codex', model: setting?.model ?? null, effort: setting?.effort });
+              } else {
+                setCustom(null);
+                setPreset(id);
+              }
+            }}
+          >
             <option value="__custom">Custom CLI, model and thinking</option>
             <option value="">Workspace worker setting</option>
             {models.data?.workerOptions
@@ -111,10 +116,23 @@ function Profile({
               ))}
           </select>
         </Field>
-        {custom && <div className="sm:col-span-2">
-          <ModelControls basic label="Employee" workspace={ws} setting={custom} runtimes={runtimes.data ?? []} onChange={setCustom} />
-          {e && <p className="mt-1 text-micro text-text-3">Changing CLI starts a new runtime session. The transcript and employee playbook stay available.</p>}
-        </div>}
+        {custom && (
+          <div className="sm:col-span-2">
+            <ModelControls
+              basic
+              label="Employee"
+              workspace={ws}
+              setting={custom}
+              runtimes={runtimes.data ?? []}
+              onChange={setCustom}
+            />
+            {e && (
+              <p className="mt-1 text-micro text-text-3">
+                Changing CLI starts a new runtime session. The transcript and employee playbook stay available.
+              </p>
+            )}
+          </div>
+        )}
         <Field label="Name">
           <input className={field} name="name" required maxLength={64} defaultValue={p?.name} placeholder="Mira" />
         </Field>
@@ -142,11 +160,10 @@ function Profile({
       </Field>
       <div className="grid gap-3 sm:grid-cols-2">
         <Field label="Ticket permissions">
-          <select className={field} name="tickets" defaultValue={p?.tickets ?? 'implement'}>
+          <select className={field} name="tickets" defaultValue={p?.tickets ?? 'file'}>
             <option value="observe">Observe only</option>
             <option value="file">File unassigned tickets</option>
             <option value="delegate">File and delegate</option>
-            <option value="implement">File, delegate and implement on request</option>
           </select>
         </Field>
         <Field label="Time zone">
@@ -222,7 +239,11 @@ function Profile({
 function DutyEditor({ e, d, close }: { e: EmployeeView; d?: EmployeeDuty; close: () => void }) {
   const s = d?.spec,
     action = useEmployeeAction();
+  const [mode, changeMode] = useState(s?.script ? 'script' : s?.probe ? 'http' : 'model');
+  const [compare, changeCompare] = useState(s?.compare ?? 'exit');
   const [cadence, set] = useState<string>(s?.cadence ?? 'daily');
+  const event = ['landing', 'webhook'].includes(cadence);
+  const monitor = !event && cadence !== 'once' && mode !== 'model';
   return (
     <form
       className="flex flex-col gap-3 rounded-r6 border border-line-2 p-3"
@@ -237,6 +258,12 @@ function DutyEditor({ e, d, close }: { e: EmployeeView; d?: EmployeeDuty; close:
               spec: {
                 ...Object.fromEntries(f),
                 enabled: true,
+                watchedOnly: f.has('watchedOnly'),
+                investigate: f.has('investigate'),
+                ...(f.get('at') ? { at: new Date(String(f.get('at'))).toISOString() } : {}),
+                ...Object.fromEntries(
+                  ['threshold', 'sustain', 'escalate', 'cooldown'].filter((k) => f.get(k)).map((k) => [k, Number(f.get(k))]),
+                ),
                 day: Number(f.get('day') || 1),
                 minutes: Number(f.get('minutes') || 60),
               },
@@ -263,14 +290,39 @@ function DutyEditor({ e, d, close }: { e: EmployeeView; d?: EmployeeDuty; close:
             <option value="daily">Daily</option>
             <option value="weekly">Weekly</option>
             <option value="monthly">Monthly</option>
+            <option value="weekdays">Monday to Friday</option>
+            <option value="once">Once</option>
+            <option value="landing">When a project ticket lands</option>
+            <option value="webhook">Incoming webhook</option>
           </select>
         </Field>
-        {cadence === 'interval' ? (
-          <Field label="Minutes">
-            <input required type="number" min={5} name="minutes" className={field} defaultValue={s?.minutes ?? 60} />
+        {event ? null : cadence === 'once' ? (
+          <Field key="once" label="Run once · browser time">
+            <input
+              className={field}
+              required
+              name="at"
+              type="datetime-local"
+              defaultValue={
+                s?.at
+                  ? new Date(Date.parse(s.at) - new Date(s.at).getTimezoneOffset() * 60000).toISOString().slice(0, 16)
+                  : undefined
+              }
+            />
+          </Field>
+        ) : cadence === 'interval' ? (
+          <Field key="interval" label="Minutes">
+            <input
+              required
+              type="number"
+              min={monitor ? 1 : 5}
+              name="minutes"
+              className={field}
+              defaultValue={s?.minutes ?? 60}
+            />
           </Field>
         ) : (
-          <Field label={e.profile.timezone}>
+          <Field key="clock" label={e.profile.timezone}>
             <input type="time" required className={field} name="time" defaultValue={s?.time ?? '09:00'} />
           </Field>
         )}
@@ -291,19 +343,103 @@ function DutyEditor({ e, d, close }: { e: EmployeeView; d?: EmployeeDuty; close:
           </Field>
         )}
       </div>
-      <Field label="Health endpoint (optional)">
-        <input
-          type="url"
-          className={field}
-          name="probe"
-          defaultValue={s?.probe}
-          placeholder="https://service.example/health"
-        />
-      </Field>
-      <p className="text-micro text-text-3">
-        A URL runs a HEAD check instead of a model task. Only failures and recoveries send alerts. Use a URL without
-        credentials.
-      </p>
+      {cadence === 'landing' && (
+        <>
+          <label>
+            <input type="checkbox" name="watchedOnly" defaultChecked={s?.watchedOnly} /> Only tickets filed or watched by
+            this employee
+          </label>
+          <p className="text-micro text-text-3">
+            Queues the instructions once per new recorded merge. Specify the deployment target, allowed procedure and
+            verification.
+          </p>
+        </>
+      )}
+      {cadence === 'webhook' && (
+        <p className="text-micro text-text-3">
+          After saving, issue a dedicated bearer key. Each unique event queues one assignment.
+        </p>
+      )}
+      {!event && cadence !== 'once' && (
+        <Field label="Execution">
+          <select className={field} value={mode} onChange={(ev) => changeMode(ev.target.value)}>
+            <option value="model">Employee assignment</option>
+            <option value="http">HTTP health or JSON metric</option>
+            <option value="script">Approved monitor script</option>
+          </select>
+        </Field>
+      )}
+      {monitor && (
+        <>
+          {mode === 'http' ? (
+            <>
+              <Field label="Endpoint · no credentials or query">
+                <input
+                  required
+                  type="url"
+                  name="probe"
+                  className={field}
+                  defaultValue={s?.probe}
+                  placeholder="https://service.example/health"
+                />
+              </Field>
+              <Field label="JSON field · leave empty for HEAD">
+                <input
+                  className={field}
+                  name="jsonPath"
+                  required={compare !== 'exit'}
+                  defaultValue={s?.jsonPath}
+                  placeholder="queue.depth"
+                />
+              </Field>
+            </>
+          ) : (
+            <Field label="Script · review in Workspace">
+              <select required name="script" className={field} defaultValue={s?.script}>
+                <option value="">Choose script…</option>
+                {e.assets
+                  .filter((a) => a.approved === a.revision)
+                  .map((a) => (
+                    <option key={a.name}>{a.name}</option>
+                  ))}
+              </select>
+            </Field>
+          )}
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="Alert condition">
+              <select
+                name="compare"
+                className={field}
+                value={compare}
+                onChange={(ev) => changeCompare(ev.target.value as typeof compare)}
+              >
+                <option value="exit">Check fails</option>
+                <option value="gt">Above</option>
+                <option value="lt">Below</option>
+                <option value="eq">Equal to</option>
+                <option value="neq">Different from</option>
+              </select>
+            </Field>
+            {compare !== 'exit' && (
+              <Field label="Threshold">
+                <input required name="threshold" type="number" step="any" className={field} defaultValue={s?.threshold} />
+              </Field>
+            )}
+            {(['sustain', 'cooldown', 'escalate'] as const).map((k, i) => (
+              <Field key={k} label={['Sustained for', 'Alert cooldown', 'Escalate after'][i] + ' (minutes)'}>
+                <input className={field} type="number" min={0} name={k} defaultValue={s?.[k] ?? 0} />
+              </Field>
+            ))}
+          </div>
+          <label>
+            <input type="checkbox" name="investigate" defaultChecked={s?.investigate} /> Queue an investigation when an alert
+            opens
+          </label>
+          <p className="text-micro text-text-3">
+            Checks run independently. Zero disables delay, cooldown or escalation. A passing sample resolves the incident.
+          </p>
+        </>
+      )}
       <Failure error={action.error} />
       <div className="flex justify-end gap-2">
         <Button size="sm" onClick={close}>
@@ -316,6 +452,110 @@ function DutyEditor({ e, d, close }: { e: EmployeeView; d?: EmployeeDuty; close:
     </form>
   );
 }
+function Hook({ ws, id, duty }: { ws: string; id: string; duty: string }) {
+  const action = useEmployeeAction<{ key: string }>();
+  return (
+    <details className="w-full break-all text-micro">
+      <summary className="cursor-pointer text-accent-link">Webhook setup</summary>
+      <p className="ac-mono my-2">
+        POST {location.origin}/employee-hooks/{ws}/{duty}
+      </p>
+      <p>
+        Send Authorization with Bearer and this key, plus a unique Idempotency-Key header. Issuing a new key invalidates the
+        previous one.
+      </p>
+      <Button size="sm" disabled={action.isPending} onClick={() => action.mutate({ path: id + '/duties/' + duty + '/key' })}>
+        Issue replacement key
+      </Button>
+      {action.data && <p className="ac-mono select-all">{action.data.key}</p>}
+      <Failure error={action.error} />
+    </details>
+  );
+}
+function Assets({ e }: { e: EmployeeView }) {
+  const action = useEmployeeAction<EmployeeAsset>(),
+    a = action.data;
+  const [editing, set] = useState(false);
+  const send = (body: unknown) => action.mutate({ path: e.id + '/assets', body }, { onSuccess: () => set(false) });
+  return (
+    <>
+      <p>Persistent files for this employee. Keep credentials in the secret store.</p>
+      <div className="flex flex-wrap gap-2">
+        {e.assets.map((x) => (
+          <Button key={x.id} size="sm" onClick={() => send({ name: x.name })}>
+            {x.name}
+            {x.name.startsWith('scripts/') ? (x.approved ? ' · approved' : ' · review') : ''}
+          </Button>
+        ))}
+        <Button
+          size="sm"
+          onClick={() => {
+            action.reset();
+            set(true);
+          }}
+        >
+          New file
+        </Button>
+      </div>
+      {editing ? (
+        <form
+          className="grid gap-2"
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            send(Object.fromEntries(new FormData(ev.currentTarget)));
+          }}
+        >
+          <Field label="Folder and filename">
+            <input required className={field} name="name" defaultValue={a?.name} placeholder="scripts/check-queue.sh" />
+          </Field>
+          <p className="text-micro text-text-3">
+            Use scripts, playbook, integrations, reports or incidents. Saving replaces the same path and revokes approval on
+            changes.
+          </p>
+          <textarea
+            required
+            className={field + ' ac-mono'}
+            rows={8}
+            name="content"
+            defaultValue={a?.content}
+            aria-label="File contents"
+          />
+          <div>
+            <Button size="sm" variant="primary" type="submit" disabled={action.isPending}>
+              Save file
+            </Button>{' '}
+            <Button size="sm" onClick={() => set(false)}>
+              Cancel
+            </Button>
+          </div>
+        </form>
+      ) : (
+        a && (
+          <>
+            <h3 className="break-all">{a.name}</h3>
+            <pre className="ac-mono max-h-80 overflow-auto rounded-r4 bg-bg-input p-3 text-micro">{a.content}</pre>
+            {a.name.startsWith('scripts/') && (
+              <>
+                <p>
+                  Approved scripts run with the daemon’s host permissions for up to 30 seconds. Review the entire script and
+                  its dependencies. Print one number for metric checks.
+                </p>
+                <Button size="sm" onClick={() => send({ name: a.name, revision: a.revision, approve: !a.approved })}>
+                  {a.approved ? 'Revoke approval' : 'Approve reviewed script'}
+                </Button>
+              </>
+            )}
+            <Button size="sm" onClick={() => set(true)}>
+              Edit file
+            </Button>
+          </>
+        )
+      )}
+      <Failure error={action.error} />
+    </>
+  );
+}
+
 function Card({ e, project, edit }: { e: EmployeeView; project: string; edit: () => void }) {
   const ws = useWs(),
     action = useEmployeeAction();
@@ -331,7 +571,9 @@ function Card({ e, project, edit }: { e: EmployeeView; project: string; edit: ()
         <div className="min-w-0 basis-full break-words sm:flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="break-words text-ui font-medium text-text-1">{e.profile.name}</h2>
-            <span className="v2-tag">{paused ? 'paused' : e.ticketId ? 'implementing' : e.status}</span>
+            <span className="v2-tag">{paused ? 'paused' : e.status}</span>
+            {!!e.pending && <span className="v2-tag">{e.pending} pending</span>}
+            {e.incidents.some((x) => !x.resolvedAt) && <span className="text-micro text-failed">Open incident</span>}
           </div>
           <div className="mt-1 text-meta text-text-3">
             {project} · {e.profile.position}
@@ -356,7 +598,7 @@ function Card({ e, project, edit }: { e: EmployeeView; project: string; edit: ()
       </div>
       {e.error && <p className="p-3 text-meta text-failed">{e.error}</p>}
       <div className="flex flex-wrap gap-1 p-2">
-        {['Responsibilities', 'Tickets', 'Activity', 'Knowledge', 'About'].map((t, i) => (
+        {['Responsibilities', 'Tickets', 'Operations', 'Workspace', 'Activity', 'Knowledge', 'About'].map((t, i) => (
           <Button
             key={t}
             size="sm"
@@ -384,14 +626,27 @@ function Card({ e, project, edit }: { e: EmployeeView; project: string; edit: ()
                     <div className="min-w-0 basis-full break-words sm:flex-1">
                       <p className="break-words">{d.spec.instruction}</p>
                       <p className="text-micro text-text-3">
-                        {d.spec.probe ? 'HTTP · ' : ''}
-                        {d.spec.cadence} · {d.nextAt ? 'Next ' + new Date(d.nextAt).toLocaleString() : 'Paused'}
+                        {d.spec.script ? d.spec.script + ' · ' : d.spec.probe ? 'HTTP · ' : ''}
+                        {d.health && d.health + ' · '}
+                        {d.spec.cadence === 'interval' ? 'Every ' + d.spec.minutes + ' min' : d.spec.cadence} ·{' '}
+                        {d.nextAt
+                          ? (Date.parse(d.nextAt) < Date.now() - 60000 ? 'Overdue · ' : 'Next ') +
+                            new Date(d.nextAt).toLocaleString()
+                          : d.spec.enabled
+                            ? 'Listening'
+                            : d.spec.cadence === 'once' && d.lastAt
+                              ? 'Ran once'
+                              : 'Paused'}
+                        {d.outcome && d.health ? ' · ' + d.outcome : ''}
                         {d.lastResult ? ' · ' + d.lastResult : ''}
                       </p>
                     </div>
-                    <Button size="sm" disabled={paused || action.isPending} onClick={() => run('duties/' + d.id + '/run')}>
-                      Run now
-                    </Button>
+                    {d.spec.cadence === 'webhook' && <Hook ws={ws} id={e.id} duty={d.id} />}
+                    {d.nextAt && (
+                      <Button size="sm" disabled={paused || action.isPending} onClick={() => run('duties/' + d.id + '/run')}>
+                        Run now
+                      </Button>
+                    )}
                     <Button size="sm" variant="ghost" onClick={() => setEditing(d.id)}>
                       Edit
                     </Button>
@@ -438,10 +693,43 @@ function Card({ e, project, edit }: { e: EmployeeView; project: string; edit: ()
                   <span className="ml-auto v2-tag">{t.status}</span>
                 </A>
               ))}
-              <p>Choose this employee in New ticket or the ticket’s Actions menu.</p>
+              <p>Use Watch in a ticket’s Actions menu. Tickets filed here are followed automatically.</p>
+              {e.watches.map((id) => (
+                <Button size="sm" key={id} onClick={() => run('watch', { ticketId: id, watch: false })}>
+                  Stop watching {e.tickets.find((t) => t.id === id)?.identifier ?? id}
+                </Button>
+              ))}
               <A to="/w/$ws/work" params={{ ws }} search={{ project: e.projectId }} className="v2-link">
                 Open project work
               </A>
+            </>
+          )}
+          {tab === 'Workspace' && <Assets e={e} />}
+          {tab === 'Operations' && (
+            <>
+              <h3 className="font-medium text-text-1">Incidents</h3>
+              {!e.incidents.length && <p>No incidents recorded.</p>}
+              {e.incidents.map((i) => (
+                <div key={i.id} className="break-words">
+                  <span className="v2-tag">{i.resolvedAt ? 'closed' : i.escalatedAt ? 'escalated' : 'open'}</span>{' '}
+                  {i.summary}
+                  <p className="text-micro text-text-3">
+                    {new Date(i.openedAt).toLocaleString()} · {i.resolution ?? 'Waiting for recovery'}
+                  </p>
+                </div>
+              ))}
+              <h3 className="font-medium text-text-1">Recent assignments</h3>
+              {!e.queue.length && <p>No assignments queued.</p>}
+              {e.queue.map((q) => (
+                <details key={q.id} className="break-words">
+                  <summary className="cursor-pointer">
+                    <span className="v2-tag">{q.status}</span> {q.task.split('\n')[0]} ·{' '}
+                    {new Date(q.createdAt).toLocaleString()}
+                  </summary>
+                  <p className="whitespace-pre-wrap">{q.task}</p>
+                  <p className="text-micro text-text-3">{q.evidence ?? 'No verification evidence recorded'}</p>
+                </details>
+              ))}
             </>
           )}
           {tab === 'Activity' &&
@@ -467,7 +755,10 @@ function Card({ e, project, edit }: { e: EmployeeView; project: string; edit: ()
               <p className="whitespace-pre-wrap">{e.profile.instructions}</p>
               <p>{e.profile.personality}</p>
               <p>
-                {e.employeeModel ? [e.employeeModel.runtime,e.employeeModel.model,e.employeeModel.effort].filter(Boolean).join(' · ') : e.workerModelId ?? 'Workspace default'} · {e.profile.timezone} · {e.profile.tickets}
+                {e.employeeModel
+                  ? [e.employeeModel.runtime, e.employeeModel.model, e.employeeModel.effort].filter(Boolean).join(' · ')
+                  : (e.workerModelId ?? 'Workspace default')}{' '}
+                · {e.profile.timezone} · {e.profile.tickets}
               </p>
 
               <div>
@@ -530,7 +821,13 @@ export function V2EmployeesPage() {
               <span className="ac-mono text-micro text-text-3">
                 {visible.length} {visible.length === 1 ? 'employee' : 'employees'}
               </span>
-              <Button className="ml-auto" variant="primary" size="sm" disabled={!!edit || !all.length} onClick={() => setEdit('new')}>
+              <Button
+                className="ml-auto"
+                variant="primary"
+                size="sm"
+                disabled={!!edit || !all.length}
+                onClick={() => setEdit('new')}
+              >
                 Hire employee
               </Button>
             </div>
@@ -550,7 +847,7 @@ export function V2EmployeesPage() {
                 title={all.length ? 'No employees yet.' : 'No projects yet.'}
                 detail={
                   all.length
-                    ? 'Hire an employee to monitor a service, report on a schedule or take ownership of tickets.'
+                    ? 'Hire an employee to monitor a service, report on a schedule or follow engineering tickets.'
                     : 'Add a project in Settings first.'
                 }
               />

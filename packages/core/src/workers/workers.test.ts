@@ -1878,37 +1878,15 @@ describe('workers', () => {
       return agent;
     }
 
-    it('reserves an employee ticket before dispatch, rejects competing claims and retains distinct checkouts', async () => {
+    it('blocks employee implementation even for legacy profiles and explicit assignments', async () => {
       const agent = await hireEmployee();
       const input = { projectId: h.projectId, kind: 'task' as const, title: 'First export' };
       expect(() => h.services.tickets!.create(HUMAN, { ...input, assigneeRoleId: h.roleId })).toThrow(/employee/i);
-      const pending = workers.takeTicketForSession(HUMAN, agent.id, input);
-      const ticket = h.db.get<Ticket>('SELECT * FROM tickets WHERE title=?', [input.title])!;
-      expect(ticket.workerId).toBe(agent.id);
-      expect(() => h.services.tickets!.assign(HUMAN, ticket.id, null)).toThrow(/owned/);
-      await expect(workers.takeTicketForSession(HUMAN, agent.id, input)).rejects.toThrow(/already holds/);
-      const first = await pending;
-      const path = first.agent.worktreePath!;
-      writeFileSync(join(path, 'keep.txt'), 'retain this');
-      h.db.update('tickets',ticket.id,{status:'done'});
-      await workers.releaseSessionTicket(HUMAN,agent.id);
-      const other = h.services.tickets!.create(HUMAN,{...input,title:'Second export'});
-      const second = await workers.takeTicketForSession(HUMAN,agent.id,{ticketId:other.identifier});
-      expect(second.agent.worktreePath).not.toBe(path);
-      expect(readFileSync(join(path,'keep.txt'),'utf8')).toBe('retain this');
-      expect(second.ticket.workerId).toBe(agent.id);
-      expect(h.db.all("SELECT id FROM agents WHERE kind='worker'")).toHaveLength(0);
-    });
-
-    it('does not dispatch another worker after a failed employee checkout', async () => {
-      const agent = await hireEmployee();
+      await expect(workers.takeTicketForSession(HUMAN,agent.id,input)).rejects.toMatchObject({code:'forbidden'});
       const t = seedTicket({assigneeRoleId:null,status:'backlog'});
-      vi.spyOn(h.ctx.registries.worktreeProviders.get('git')!, 'create').mockRejectedValueOnce(new Error('simulated outage'));
-      await expect(workers.takeTicketForSession(HUMAN,agent.id,{ticketId:t.id})).rejects.toThrow(/outage/);
-      expect(h.services.tickets!.get(t.id)).toMatchObject({workerId:null,assigneeRoleId:null,status:'backlog'});
-      expect(workers.get(agent.id).ticketId).toBeNull();
-      h.db.update('employees',agent.id,{profileJson:{tickets:'file'}});
       await expect(workers.takeTicketForSession(HUMAN,agent.id,{ticketId:t.id})).rejects.toMatchObject({code:'forbidden'});
+      expect(() => h.services.tickets!.assign(HUMAN,t.id,h.roleId)).toThrow(/employee/i);
+      expect(h.services.tickets!.get(t.id)).toMatchObject({workerId:null,assigneeRoleId:null,status:'backlog'});
     });
 
     it('never leaves the ticket in the shape supervisor.spawnPending() sweeps for (VS-495 race)', async () => {

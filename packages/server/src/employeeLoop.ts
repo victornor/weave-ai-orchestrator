@@ -1,7 +1,15 @@
 import { TelegramClient } from '@weave-ai/channel-telegram';
-import { employeeActivity, nextDuty, type CoreServices, type WorkspaceContext } from '@weave-ai/core';
-import { nowIso } from '@weave-ai/db';
-import type { Employee, EmployeeDuty } from '@weave-ai/shared';
+import { measure } from './employeeMonitor.js';
+import {
+  queueAssignment,
+  dispatchEmployee,
+  employeeActivity,
+  nextDuty,
+  type CoreServices,
+  type WorkspaceContext,
+} from '@weave-ai/core';
+import { nowIso, newId } from '@weave-ai/db';
+import type { EmployeeIncident, Employee, EmployeeDuty } from '@weave-ai/shared';
 
 export const botSecret = (id: string) => 'WEAVE_EMPLOYEE_TELEGRAM_' + id;
 type Message = {
@@ -101,6 +109,9 @@ export class EmployeeLoop {
         nowIso(),
       ]))
         this.once(d.id, () => this.check(e, d));
+      this.landings(e);
+      this.once('escalate' + e.id, () => this.escalate(e));
+      dispatchEmployee(this.ctx, this.services, e);
       this.once('tickets' + e.id, () => this.followTickets(e));
       if (!e.botId) continue;
       const token = this.services.secrets.value(botSecret(e.id));
@@ -119,32 +130,22 @@ export class EmployeeLoop {
       `
     SELECT t.id,t.identifier,t.status,t.title FROM tickets t
     LEFT JOIN employee_ticket_updates u ON u.ticket_id=t.id AND u.employee_id=?
-    WHERE t.project_id=? AND (t.worker_id=? OR t.created_by_id=? OR t.assignee_role_id=?)
+    WHERE t.project_id=? AND (t.worker_id=? OR t.created_by_id=? OR t.assignee_role_id=? OR t.id IN (SELECT ticket_id FROM employee_watches WHERE employee_id=?))
     AND (u.status IS NULL OR u.status!=t.status)`,
-      [e.id, e.projectId, e.id, e.id, e.roleId],
+      [e.id, e.projectId, e.id, e.id, e.roleId, e.id],
     );
     for (const t of changes) {
       if (!this.current(e)) return;
-      if (
-        t.status === 'done' &&
-        (this.services.workers.get(e.id).ticketId || this.services.workers.get(e.id).status !== 'active')
-      )
-        continue;
       const note = t.identifier + ' · ' + t.status.replaceAll('_', ' ') + ' · ' + t.title;
       if (t.status === 'done') {
-        const wake = this.services.wake.enqueue(e.id, {
-          source: 'system',
-          reason: 'Verify ticket outcome',
-          idempotencyKey: 'verify:' + t.id,
-          payload: {
-            threadId: e.threadId,
-            employeeTask:
-              'Review ' +
-              t.identifier +
-              ' after completion. Check delivery evidence and verify the outcome read-only. Report any missing deployment or verification separately from ticket completion.',
-          },
-        });
-        if (wake.status === 'skipped') continue;
+        queueAssignment(
+          this.ctx,
+          e,
+          'verify:' + t.id,
+          'Check delivery evidence for ' +
+            t.identifier +
+            ' read-only. Report missing deployment or verification. Completion alone never authorizes deployment.',
+        );
       }
       if (['proposed', 'blocked', 'in_review', 'done', 'cancelled'].includes(t.status)) {
         await this.services.threads.outbound({ kind: 'system', id: null }, e.threadId, note);
@@ -157,59 +158,135 @@ export class EmployeeLoop {
       ]);
     }
   }
-  async check(e: Employee, d: EmployeeDuty) {
+  private landings(e: Employee) {
     const { db } = this.ctx;
-    let wakeId: string | null = null;
-    let outcome = 'Queued',
-      health: string | null = null;
-    if (d.spec.probe) {
-      try {
-        const res = await fetch(d.spec.probe, {
-          method: 'HEAD',
-          redirect: 'manual',
-          signal: AbortSignal.any([this.stopSignal.signal, AbortSignal.timeout(10000)]),
-        });
-        health = res.ok ? 'healthy' : 'failed';
-        outcome = 'HTTP ' + res.status;
-      } catch {
-        health = 'failed';
-        outcome = 'Endpoint unreachable';
-      }
-      if (!this.current(e) || !db.get('SELECT id FROM employee_duties WHERE id=? AND next_at=?', [d.id, d.nextAt])) return;
-      if (health !== d.health && (health === 'failed' || d.health === 'failed')) {
-        const text = (health === 'failed' ? 'Alert' : 'Recovered') + ' · ' + d.spec.instruction + ' — ' + outcome;
-        await this.services.threads.outbound({ kind: 'system', id: null }, e.threadId, text);
-        employeeActivity(this.ctx, e.id, text);
-      }
-    } else {
-      const a = this.services.workers.get(e.id);
-      // Never inject routine work into an active implementation or interrupt a conversation.
-      if (
-        a.ticketId ||
-        a.status !== 'active' ||
-        db.get(
-          "SELECT id FROM wakeups WHERE agent_id=? AND (status='claimed' OR (status='queued' AND (not_before IS NULL OR not_before<=?)))",
-          [e.id, nowIso()],
-        )
-      )
-        return;
-      const w = this.services.wake.enqueue(e.id, {
-        source: 'timer',
-        reason: 'Employee responsibility',
-        idempotencyKey: 'duty:' + d.id + ':' + d.nextAt,
-        payload: { threadId: e.threadId, employeeTask: d.spec.instruction, dutyId: d.id },
-      });
-      if (w.status === 'skipped') return;
-      wakeId = w.id;
-      employeeActivity(this.ctx, e.id, 'Queued · ' + d.spec.instruction.slice(0, 120));
+    for (const d of db.all<EmployeeDuty>(
+      "SELECT * FROM employee_duties WHERE employee_id=? AND json_extract(spec_json,'$.cadence')='landing' AND json_extract(spec_json,'$.enabled')=1",
+      [e.id],
+    )) {
+      const rows = db.all<{ identifier: string; id: string; sha: string }>(
+        `SELECT id,identifier,json_extract(delivery_json,'$.mergeCommit') sha FROM tickets t
+        WHERE project_id=? AND status='done' AND completed_at>=? AND json_extract(delivery_json,'$.merged')=1
+        AND (?=0 OR created_by_id=? OR id IN (SELECT ticket_id FROM employee_watches WHERE employee_id=?))
+        AND NOT EXISTS(SELECT 1 FROM employee_queue q WHERE q.employee_id=? AND q.event_key='land:'||?||':'||t.id||':'||json_extract(t.delivery_json,'$.mergeCommit'))`,
+        [e.projectId, d.since ?? e.createdAt, d.spec.watchedOnly ? 1 : 0, e.id, e.id, e.id, d.id],
+      );
+      for (const t of rows)
+        if (typeof t.sha === 'string' && /^[a-f0-9]{7,64}$/i.test(t.sha)) {
+          queueAssignment(
+            this.ctx,
+            e,
+            'land:' + d.id + ':' + t.id + ':' + t.sha,
+            d.spec.instruction +
+              '\nRecorded landing ' +
+              t.identifier +
+              ' at ' +
+              t.sha +
+              '. Verify the target branch, revision and existing deployment before acting. Follow owner authorization only. Check health and report evidence.',
+            d.id,
+          );
+        }
     }
-    db.update('employee_duties', d.id, {
-      lastAt: nowIso(),
-      wakeId,
-      outcome,
-      health,
-      nextAt: d.spec.enabled ? nextDuty(d.spec, e.profile.timezone) : null,
+  }
+  private async escalate(e: Employee) {
+    const { db } = this.ctx;
+    for (const i of db.all<EmployeeIncident & { delay: number }>(
+      `SELECT i.*,json_extract(d.spec_json,'$.escalate') delay FROM employee_incidents i JOIN employee_duties d ON d.id=i.duty_id WHERE i.employee_id=? AND i.resolved_at IS NULL AND i.escalated_at IS NULL`,
+      [e.id],
+    )) {
+      if (!i.delay || Date.now() - Date.parse(i.openedAt) < i.delay * 60000 || !this.current(e)) continue;
+      await this.notice(e, 'Still failing · ' + i.summary);
+      db.update('employee_incidents', i.id, { escalatedAt: nowIso() });
+    }
+  }
+  private async notice(e: Employee, text: string) {
+    await this.services.threads.outbound({ kind: 'system', id: null }, e.threadId, text);
+    employeeActivity(this.ctx, e.id, text);
+  }
+  async check(e: Employee, d: EmployeeDuty) {
+    const { db } = this.ctx,
+      s = d.spec;
+    const sample = s.probe || s.script ? await measure(this.ctx, e, d, this.stopSignal.signal) : null;
+    if (
+      !this.current(e) ||
+      !db.get('SELECT id FROM employee_duties WHERE id=? AND next_at=? AND revision IS ?', [
+        d.id,
+        d.nextAt,
+        d.revision ?? null,
+      ])
+    )
+      return;
+    const now = nowIso();
+    let message = '';
+    db.transaction(() => {
+      let health: string | null = null,
+        failedSince: string | null = null,
+        lastAlert = d.lastAlert ?? null;
+      if (!sample) {
+        queueAssignment(this.ctx, e, 'timer:' + d.id + ':' + d.nextAt, s.instruction, d.id);
+        employeeActivity(this.ctx, e.id, 'Queued · ' + s.instruction.slice(0, 120));
+      } else if (sample.failed) {
+        failedSince = d.failedSince ?? now;
+        health = Date.parse(now) - Date.parse(failedSince) >= (s.sustain ?? 0) * 60000 ? 'failed' : 'pending';
+        if (
+          health === 'failed' &&
+          !db.get('SELECT id FROM employee_incidents WHERE duty_id=? AND resolved_at IS NULL', [d.id])
+        ) {
+          const id = newId(),
+            summary = s.instruction + ' — ' + sample.outcome;
+          db.insert('employee_incidents', { id, employeeId: e.id, dutyId: d.id, openedAt: now, summary });
+        }
+        if (!lastAlert || Date.parse(now) - Date.parse(lastAlert) >= (s.cooldown ?? 0) * 60000) {
+          const incident = db.get<EmployeeIncident>(
+            'SELECT * FROM employee_incidents WHERE duty_id=? AND resolved_at IS NULL',
+            [d.id],
+          );
+          if (incident && !incident.alertedAt) {
+            const { id, summary } = incident;
+            db.update('employee_incidents', id, { alertedAt: now });
+            lastAlert = now;
+            message = 'Alert · ' + summary;
+            if (s.investigate)
+              queueAssignment(
+                this.ctx,
+                e,
+                'incident:' + id,
+                'Investigate incident ' +
+                  id +
+                  ' if still open. ' +
+                  summary +
+                  '. Follow the approved recovery procedure, file engineering defects and report evidence.',
+                d.id,
+              );
+          }
+        }
+      } else {
+        health = 'healthy';
+        if (d.health === 'failed') {
+          message = 'Recovered · ' + s.instruction + ' — ' + sample.outcome;
+          db.run('UPDATE employee_incidents SET resolved_at=?,resolution=? WHERE duty_id=? AND resolved_at IS NULL', [
+            now,
+            sample.outcome,
+            d.id,
+          ]);
+          db.run(
+            "UPDATE employee_queue SET status='cancelled',updated_at=? WHERE duty_id=? AND status='pending' AND event_key LIKE 'incident:%'",
+            [now, d.id],
+          );
+        }
+      }
+      db.update('employee_duties', d.id, {
+        lastAt: now,
+        health,
+        failedSince,
+        lastAlert,
+        wakeId: null,
+        outcome: sample?.outcome ?? 'Queued',
+        nextAt: s.enabled && s.cadence !== 'once' ? nextDuty(s, e.profile.timezone) : null,
+        ...(s.cadence === 'once' ? { specJson: { ...s, enabled: false } } : {}),
+      });
     });
+    if (message) await this.notice(e, message);
   }
   private async receive(e: Employee, client: TelegramClient) {
     const { db } = this.ctx;

@@ -1147,8 +1147,8 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
 
   const service: TicketsService = {
     create(actor, input: TicketCreateInput, sessionId?: string) {
-      if (input.assigneeRoleId && !sessionId && db.get('SELECT id FROM employees WHERE role_id = ?', [input.assigneeRoleId])) {
-        throw new OcError('validation', 'Choose Implement on the employee page to reserve this ticket for an employee.');
+      if ((input.assigneeRoleId || sessionId) && db.get('SELECT id FROM employees WHERE role_id=? OR id=?', [input.assigneeRoleId ?? null,sessionId ?? null])) {
+        throw new OcError('validation', 'Choose an engineering role. Employees can watch tickets.');
       }
       if (input.projectId) {
         // Accept a project slug as well as its id.
@@ -1258,7 +1258,7 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
     assign(actor, id, roleId, workerModelId, sessionId) {
       const t = get(id);
       if (t.workerId && db.get('SELECT id FROM employees WHERE id = ?', [t.workerId])) throw new OcError('conflict', 'This ticket is already owned by an employee.');
-      if (roleId && !sessionId && db.get('SELECT id FROM employees WHERE role_id = ?', [roleId])) throw new OcError('validation', 'Use Implement on the employee page to claim this ticket.');
+      if ((roleId || sessionId) && db.get('SELECT id FROM employees WHERE role_id=? OR id=?', [roleId ?? null,sessionId ?? null])) throw new OcError('validation', 'Choose an engineering role. Employees can watch tickets.');
       // VS-668: a ticket created before creation derived its project can be corrected by assigning
       // the role it is meant for; a role is always project-scoped, so assignment implies the project.
       let adoptedProjectId: string | null = null;

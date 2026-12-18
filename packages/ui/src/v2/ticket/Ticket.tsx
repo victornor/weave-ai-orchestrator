@@ -13,7 +13,7 @@ import { A, useGo, useSearchParams } from '../../app/link';
 import { useWs } from '../../api/context';
 import { Tabs } from '../../components/Tabs';
 import { StatusGlyph, Badge } from '../../components/StatusGlyph';
-import { available, useEmployees, useImplement } from '../employees';
+import { useEmployees, useEmployeeAction } from '../employees';
 import { Button } from '../../components/Button';
 import { Markdown } from '../../components/Markdown';
 import { DecisionCard } from '../../components/DecisionCard';
@@ -285,9 +285,9 @@ function TicketActionsMenu({ ticket, blockers }: { ticket: Ticket; blockers: Tic
   const discard = useDiscardTicket();
   const assign = useAssignTicket();
   const employees = useEmployees();
-  const implement = useImplement();
+  const watch = useEmployeeAction();
   const [employeeId, setEmployeeId] = useState('');
-  const choices = employees.data?.filter(e=>available(e,ticket.projectId)) ?? [];
+  const choices = employees.data?.filter(e=>e.projectId===ticket.projectId && e.state==='active') ?? [];
   const setBlockers = useSetTicketBlockers();
   const roles = useRoles();
   const [reason, setReason] = useState('');
@@ -337,14 +337,14 @@ function TicketActionsMenu({ ticket, blockers }: { ticket: Ticket; blockers: Tic
             </Button>
           </div>
 
-          {!ticket.workerId && !ticket.assigneeRoleId && !ticket.assigneeHuman && ['backlog','todo'].includes(ticket.status) && choices.length>0 && <div className="flex items-center gap-1.5">
+          {choices.length>0 && <div className="flex items-center gap-1.5">
             <select aria-label="Employee" className="h-7 min-w-0 flex-1 rounded-r4 border border-line-2 bg-bg-input px-1.5 text-micro text-text-1" value={employeeId} onChange={ev=>setEmployeeId(ev.target.value)}>
               <option value="">Employee…</option>
               {choices.map(e=><option key={e.id} value={e.id}>{e.profile.name}</option>)}
             </select>
-            <Button size="sm" disabled={!employeeId||implement.isPending} onClick={()=>implement.mutate({path:employeeId+'/implement',body:{ticketId:ticket.id}},{onSuccess:()=>setOpen(false)})}>Implement</Button>
+            <Button size="sm" disabled={!employeeId||watch.isPending} onClick={()=>watch.mutate({path:employeeId+'/watch',body:{ticketId:ticket.id}},{onSuccess:()=>setOpen(false)})}>Watch</Button>
           </div>}
-          {implement.isError && <p role="alert" className="text-micro text-failed">{implement.error.message}</p>}
+          {watch.isError && <p role="alert" className="text-micro text-failed">{watch.error.message}</p>}
           <button
             type="button"
             disabled={blockers.length === 0 || setBlockers.isPending}

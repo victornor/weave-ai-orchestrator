@@ -15,7 +15,7 @@ const HUMAN = { kind: 'human' as const, id: 'victor' };
 const role = (runtimeId: string, model: string | null = null, effort: string | null = null) => ({ runtimeId, model, effort });
 
 describe('modelSettingFor', () => {
-  it('keeps employee-specific settings through a ticket without changing ordinary workers', () => {
+  it('keeps employee-specific settings scoped to the session', () => {
     const employeeModel = { runtime: 'opencode', model: 'local/test', effort: 'medium' };
     expect(modelSettingFor(config, 'session', null, { employeeModel })).toEqual(employeeModel);
     expect(modelSettingFor(config, 'session', {workerModelId:'other'}, { employeeModel })).toEqual(employeeModel);

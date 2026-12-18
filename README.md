@@ -136,7 +136,7 @@ Three rules worth internalising:
 
 ## Project employees
 
-[Hire an employee](docs/EMPLOYEES.md) from a project to monitor services, deliver reports in Telegram and take ownership of tickets.
+[Hire an employee](docs/EMPLOYEES.md) from a project to monitor services, deliver reports in Telegram and follow engineering tickets through deployment.
 
 ## Requirements
 

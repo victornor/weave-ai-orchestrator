@@ -24,7 +24,7 @@ export function agentRoutes(deps: AppDeps): Hono<AppEnv> {
 
   app.get('/tools', (c) => {
     const ctx = toolCtx(c as never);
-    return c.json(toolListFor(ctx.claims.agentKind, ctx.ws, ctx.claims.firstTurn));
+    return c.json(toolListFor(ctx.claims.agentKind, ctx.ws, ctx.claims.firstTurn, ctx.claims.agentId));
   });
 
   app.post('/tools/:tool', async (c) => {

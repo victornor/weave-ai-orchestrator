@@ -65,10 +65,12 @@ The workspace operator API uses the following paths under `/api/w/:ws`. See [Pro
 - `POST /employees/new/settings` hires with `{projectId,profile,workerModelId?,employeeModel?,mcpServers?,token?}`. Use an individual `employeeModel` with `{runtime,model,effort?}` or a saved `workerModelId`. Set both to null for workspace defaults. Profile fields include name, position, instructions, personality, timezone, tickets, manageDuties, owner and group. Telegram IDs are strings.
 - `POST /employees/:id/settings` replaces the profile. Omit the token to keep it or supply `disconnect:true` to remove it.
 - `POST /employees/:id/state` accepts `{state}` with active, paused or retired.
-- `POST /employees/:id/duties` accepts `{id?,spec}`. A spec has instruction, cadence (interval, daily, weekly, monthly), minutes, time, day, enabled and optional probe.
+- `POST /employees/:id/duties` accepts `{id?,spec}`. A spec has instruction, cadence (interval, daily, weekdays, weekly, monthly, once, landing, webhook), minutes, time, day, enabled and optional probe. Once uses `at` in UTC. Landing can set `watchedOnly`. Monitors accept `script` or `probe` with optional `jsonPath`, numeric `threshold`, `compare` (gt, lt, eq, neq or exit), `sustain`, `cooldown`, `escalate` in minutes and `investigate`.
 - `POST /employees/:id/duties/:duty/run` requests a check. `POST /employees/:id/duties/:duty/remove` deletes the duty.
-- `POST /employees/:id/implement` claims an existing ticket with `{ticketId}` or creates and claims with `{title,kind?,description?,priority?}`. Returns the ticket.
-- Employee sessions use `weave_employee_project`, `weave_employee_playbook`, `weave_employee_duties`, `weave_ticket_create` and `weave_session_take_ticket`. Project, role and worker identity come from the authenticated session.
+- `POST /employees/:id/watch` accepts `{ticketId,watch?}` in the employee's project. The default is to follow the ticket.
+- `POST /employees/:id/assets` accepts `{name,content?}` to read or replace a file. To approve or revoke a monitor script send `{name,revision,approve}` without content.
+- `POST /employees/:id/duties/:duty/key` rotates the webhook bearer key. Send events to `POST /employee-hooks/:ws/:duty` with that bearer key, a unique `Idempotency-Key` and up to 8192 bytes of data. Replays return 202 without another assignment. At 100 pending events per hook, retry new events later.
+- Employee sessions use `weave_employee_project`, `weave_employee_playbook`, `weave_employee_duties`, `weave_employee_assets`, `weave_employee_watch`, `weave_employee_operations` and `weave_ticket_create`. Project, role and worker identity come from the authenticated session. Employees cannot take tickets.
 
 ### Scheduled tasks (routines)
 Human-facing name is **Scheduled tasks**; HTTP/CLI/MCP identifiers stay `routines` / `routine` (VS-220). Recurring alarms that wake the weaver with an instruction via the existing wake queue. Default action is `report` (look, then reply); `file_work` is the only filing licence. Cap `maxTicketsPerFire` ≤ 8 (defaults 0 / 3).

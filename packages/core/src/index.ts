@@ -58,3 +58,4 @@ export { PluginDataService } from './plugins/data.js';
 export { recheckRuntimeLogin } from './runs/authgate.js';
 export { employee, employeeView, nextDuty, saveDuty, activity as employeeActivity } from './employees.js';
 export { assertKnownTimezone } from './routines/schedule.js';
+export { operations,watchTicket,employeeAsset,queueAssignment,dispatchEmployee,eventDuty,cancelDuty } from './employees.js';

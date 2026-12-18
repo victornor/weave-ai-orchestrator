@@ -1,6 +1,6 @@
 # Project employees
 
-Open **Employees** in a workspace or in the project header. Choose **Hire employee**. Give the employee a name, position, mission, personality, local time zone and model option. Choose **Custom CLI, model and thinking** to set an individual runtime, model and thinking level where supported. This applies to the employee’s conversation and assigned tickets. You can also use a saved worker preset or the workspace default. Change these choices in employee settings. Switching runtimes starts a new CLI session.
+Open **Employees** in a workspace or in the project header. Choose **Hire employee**. Give the employee a name, position, mission, personality, local time zone and model option. Choose **Custom CLI, model and thinking** to set an individual runtime, model and thinking level where supported. This applies to the employee’s conversation and queued operations. You can also use a saved worker preset or the workspace default. Change these choices in employee settings. Switching runtimes starts a new CLI session.
 
 Onboarding starts a standing project conversation. **Open chat** uses the existing session screen. The employee can read tracked files at the current project HEAD, read project knowledge, keep a playbook and use allowed MCP servers. Give it a measurable outcome and ask how it would verify it. For example, “Check yesterday’s export by 07:00 Copenhagen time. Tell me if the delivered file is missing. On Fridays summarize delivery times.”
 
@@ -8,7 +8,7 @@ Onboarding starts a standing project conversation. **Open chat** uses the existi
 
 Use Settings to enable only the MCP servers required for the job. For SSH, provision an appropriately restricted remote account and expose its approved operations through a configured MCP server. Where the Services plugin is installed, an employee can also use its agent tools. No server login is created automatically. Project code access through the employee project tool is read-only. The underlying coding CLI still runs under Weave's existing host and runtime permissions. A mission, ticket setting or playbook is not a shell sandbox. Use isolated hosts and restricted credentials for sensitive workloads.
 
-Ticket permissions are cumulative. Observe prevents creation and personal claims through the employee tools. File adds unassigned project tickets. Delegate adds assignment to ordinary roles in the same project. Implement permits personal work on request. Existing project policy and ticket approval rules still apply. The model interprets the human request. A scheduled turn alone cannot claim work. The owner controls bot settings and HTTP targets.
+Employees manage deployments. Weaver and engineering roles own implementation, review and delivery. Observe allows monitoring. File adds unassigned project tickets. Delegate adds assignment to existing engineering roles. Existing implementation profiles migrate to Delegate. Employee roles cannot be assigned engineering tickets. A legacy checkout is preserved for manual recovery.
 
 ## Telegram
 
@@ -18,14 +18,31 @@ To use a group, add the bot and enter the signed numeric group ID. Use a dedicat
 
 The outbox retries failed sends with backoff. A network failure after Telegram accepts a send can cause a duplicate. Scheduled results and ticket notices go to the private chat. A message typed on the dashboard can also produce a private Telegram answer.
 
-## Duties and incidents
+## Responsibilities and the queue
 
-Add duties through Responsibilities or ask the employee to maintain them in chat. Turn off scheduled edits to keep those changes owner-only. Intervals have a five-minute minimum. Weekly days start on Monday. Monthly dates beyond the month use its last day. A missed duty runs once on return. A queued or completed model turn describes execution, not proof of system health.
+Choose **Responsibilities** or ask the employee in chat. Verify that a corresponding row appears. **Allow edits to scheduled responsibilities** controls the employee's ability to maintain these rows. The loop checks every three seconds while the workspace, role and employee are active. A daemon outage stops checks. An overdue responsibility runs once on return.
 
-An optional HTTP(S) endpoint switches a duty to an independent HEAD probe. Use a trusted endpoint that supports HEAD and does not require credentials, query parameters or redirects. Only 2xx is healthy. Failure and recovery transitions send alerts. An employee can hold a coding ticket while probes continue. Model-based duties wait for an available session. Pausing an employee stops future checks and polling and requests interruption of a running turn. Retirement requires releasing any current ticket. The daemon must be running to monitor a service.
+Choose an interval, daily, weekdays, weekly, monthly, once, a recorded landing or an incoming webhook. Calendar schedules use the employee's time zone. The one-time picker uses the browser's local time and saves a UTC instant. A monthly day beyond month end uses the last day. Model intervals start at five minutes. Independent monitors can sample every minute.
 
-## Ownership
+**Operations** shows recent assignments and incidents. The SQLite queue retains pending work while the employee is busy or paused. One operational assignment is dispatched at a time in arrival order. Conversation turns use the existing session inbox. A completed wake without explicit evidence is unverified. Verified means the employee recorded evidence, so inspect it before relying on an important outcome. Editing or removing a responsibility cancels pending work from its previous configuration. It cannot undo work already underway.
 
-In **Work → New ticket**, choose an implementation owner. On an existing unassigned project ticket in backlog or todo, choose **Actions → Employee → Implement**. Alternatively ask in the employee chat, “Implement ABC-42 yourself.” If someone already owns it, the employee cannot silently replace them. You can also ask to file a finding or delegate to another project role. The employee's own role is reserved for its persistent session.
+## Monitoring
 
-A personal claim writes the owner with the initial assignment before provisioning a Git worktree. The same agent returns to its conversation after completion. Earlier checkouts are retained for review. Watch disk usage. If provisioning fails, check the board for the unassigned ticket and retry that ticket after fixing the checkout. The employee follows filed and delegated work and requests verification after completion. Absence of deployment evidence should be reported explicitly.
+Use **Run now** to check a scheduled responsibility. A HEAD probe accepts a 2xx response. A JSON check uses GET with a dotted field path such as `queue.depth`. HTTP checks have a ten-second timeout, reject redirects and accept JSON up to 256 KiB. Use trusted URLs without embedded credentials or query strings. The owner establishes allowed targets. An employee can reuse an existing exact URL.
+
+For SSH, process status, logs or SQL, save a reviewed POSIX shell script under **Workspace**. For example, a restricted SSH alias could expose a read-only queue metric.
+
+```sh
+set -eu
+ssh -o BatchMode=yes -o ConnectTimeout=5 production-metrics queue-depth
+```
+
+Name it `scripts/queue.sh`. Review the entire source and dependencies. Approval is tied to the exact content and is revoked on edits. The script runs as the daemon user via /bin/sh with a minimal environment, a persistent per-employee working directory and a 30-second timeout. It has host permissions. Use a restricted account, absolute paths and trusted dependencies. A script should exit zero on success and print only one number for metric checks. Never include secrets in files, event payloads, evidence or output. The workspace files live in SQLite and the script working directory is under the workspace state directory in `employee-operations/<employee-id>`.
+
+For a queue threshold, sample every minute, select Above 500, sustain for five minutes and enable investigation. Set escalation to 15 for one reminder after 15 unresolved minutes. Cooldown delays a repeat notification after a recent alert. Failed sampling also counts as a failure. The first passing check resolves an open incident and cancels a pending investigation. Monitor execution is independent of model availability. An investigation can follow the playbook, file a defect, watch its progress and record evidence. Changing a monitor closes its incident as unverified.
+
+## Tickets and deployments
+
+Use **Ticket → Actions → Employee → Watch** or ask the employee in chat. Filed tickets are followed automatically. Completion queues a read-only delivery check. Use **When a project ticket lands** for deployment work. It requires a newly completed project ticket with recorded merged delivery and a commit SHA. Restrict it to watched and filed tickets if desired. Each duty queues at most once per ticket and SHA. A recorded landing is a signal to check the actual branch and deployment. A deployment still needs an authorized procedure, working access and health verification.
+
+For other event sources, choose **Incoming webhook** and issue the dedicated key in **Webhook setup**. Keep the key private. Each new event queues one model assignment. Only connect trusted sources. Treat the body as untrusted data. See [the API](API.md#project-employees) for delivery headers and limits.

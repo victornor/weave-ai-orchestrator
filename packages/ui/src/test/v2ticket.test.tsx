@@ -7,7 +7,7 @@ import { ToastProvider } from '../components/Toast';
 import { agent, decision, project, ticket, workProduct } from './factories';
 
 const state = vi.hoisted(() => ({
-  implement: vi.fn(),
+  watch: vi.fn(),
   ticket: undefined as Ticket | undefined,
   notFound: false,
   documents: [] as Array<{ key: string; revision: number; updatedAt: string }>,
@@ -53,10 +53,10 @@ const usage: UsageTotals = { tokensIn: 10_000, tokensOut: 8_400, tokensCached: 0
 vi.mock('../v2/employees', async (importOriginal) => ({
   ...await importOriginal<typeof import('../v2/employees')>(),
   useEmployees: () => ({ data: [
-    { id: 'mira', projectId: 'p1', profile: {name: 'Mira', tickets: 'implement'}, state: 'active', status: 'active' },
-    { id: 'other', projectId: 'p2', profile: {name: 'Other', tickets: 'implement'}, state: 'active', status: 'active' },
+    { id: 'mira', projectId: 'p1', profile: {name: 'Mira', tickets: 'file'}, state: 'active', status: 'active' },
+    { id: 'other', projectId: 'p2', profile: {name: 'Other', tickets: 'file'}, state: 'active', status: 'active' },
   ] }),
-  useImplement: () => ({ mutate: state.implement, isPending: false, isError: false }),
+  useEmployeeAction: () => ({ mutate: state.watch, isPending: false, isError: false }),
 }));
 vi.mock('../api/hooks', () => ({
   useTicket: () =>
@@ -301,13 +301,13 @@ describe('V2 ticket actions', () => {
     expect(state.discard).toHaveBeenCalledWith({ id: 'tk_42' }, expect.anything());
   });
 
-  it('claims an available backlog ticket through the employee path', () => {
+  it('watches a ticket without claiming it', () => {
     state.ticket = ticket({id:'tk_42', projectId:'p1', status:'backlog', workerId:null, assigneeRoleId:null, assigneeHuman:false});
     renderScreen();
     fireEvent.click(screen.getByRole('button',{name:'Actions'}));
     fireEvent.change(screen.getByLabelText('Employee'),{target:{value:'mira'}});
-    fireEvent.click(screen.getByRole('button',{name:'Implement'}));
-    expect(state.implement).toHaveBeenCalledWith({path:'mira/implement',body:{ticketId:'tk_42'}},expect.anything());
+    fireEvent.click(screen.getByRole('button',{name:'Watch'}));
+    expect(state.watch).toHaveBeenCalledWith({path:'mira/watch',body:{ticketId:'tk_42'}},expect.anything());
     expect(state.assign).not.toHaveBeenCalled();
   });
 

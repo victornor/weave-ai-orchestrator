@@ -3,7 +3,7 @@
  * and `POST /api/w/:ws/agent/tools/:tool` for the `weave` CLI. Every tool returns a `ToolResult`;
  * nothing throws to the client.
  */
-import { employee, saveDuty, employeeActivity } from '@weave-ai/core';
+import { employee, saveDuty, employeeActivity, operations, employeeAsset, watchTicket } from '@weave-ai/core';
 import { DutySpec, type Employee } from '@weave-ai/shared';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -976,8 +976,31 @@ export const TOOLS: ToolDef[] = [
     },
   },
   {
+    name:'weave_employee_watch', scope:'session',input:z.object({ticketId:z.string().min(1),watch:z.boolean().default(true)}),
+    description:'Follow an engineering ticket by project identifier or ID. This never changes ownership.',
+    handler:(ctx,i)=>watchTicket(ctx.ws.ctx,employee(ctx.ws.ctx,requireOwnSession(ctx)),i.ticketId,i.watch)
+  },
+  {
+    name:'weave_employee_assets',scope:'session',input:z.object({name:z.string(),content:z.string().max(65536).optional()}),
+    description:'Read or save an operational asset by folder/filename. Folders: scripts, playbook, integrations, reports, incidents. Never store secrets. Monitor scripts use POSIX sh and must be approved by the operator after every change.',
+    handler:(ctx,i)=>employeeAsset(ctx.ws.ctx,employee(ctx.ws.ctx,requireOwnSession(ctx)),i.name,i.content)
+  },
+  {
+    name:'weave_employee_operations',scope:'session',input:z.object({result:z.object({id:z.string(),status:z.enum(['verified','failed']),evidence:z.string().trim().min(1).max(2000)}).optional()}),
+    description:'List operational assets, incidents, watches and queued work. Record the current assignment result with evidence. Link any engineering ticket in your evidence. Report unknown outcomes as failed.',
+    handler:(ctx,i)=>{
+      const c=ctx.ws.ctx,e=employee(c,requireOwnSession(ctx)),r=i.result;
+      if(r){
+        if(!flattenWakes(bundledWakes(ctx)).some(w=>w.payload.assignmentId===r.id)||!c.db.get("SELECT id FROM employee_queue WHERE employee_id=? AND id=? AND status='dispatched'",[e.id,r.id]))throw new OcError('forbidden','Only the current assignment can be verified');
+        c.db.update('employee_queue',r.id,{status:r.status,evidence:r.evidence,updatedAt:new Date().toISOString()});
+        employeeActivity(c,e.id,'Assignment '+r.status+' · '+r.evidence.slice(0,120));
+      }
+      return operations(c,e)
+    }
+  },
+  {
     name: 'weave_employee_duties', scope: 'session', input: z.object({ id:z.string().optional(), spec:DutySpec.optional() }),
-    description: 'Project employees only. Omit spec to list your duties. Give a full spec to create, or include id to replace your duty. Set enabled false to pause. Local time HH:mm, Monday=1, monthly day clamps to month end. Probes are owner-only.',
+    description: 'Project employees only. Omit spec to list your duties. Give a full spec to create, or include id to replace your duty. Set enabled false to pause. Local time HH:mm, Monday=1, monthly day clamps to month end. Use approved HTTP targets or approved scripts for deterministic checks. Numeric compare is an alert condition. sustain, cooldown, escalate are minutes. landing needs recorded project merge. webhook needs an owner-issued key. once needs UTC at.',
     handler: (ctx,i)=>{
       const e=employee(ctx.ws.ctx,requireOwnSession(ctx));
       if(!i.spec)return ctx.ws.ctx.db.all('SELECT * FROM employee_duties WHERE employee_id=?',[e.id]);
@@ -995,20 +1018,12 @@ export const TOOLS: ToolDef[] = [
     description: "A persistent session takes a ticket as its own work — never on your own judgement, only when the human asked for it. Pass ticketId to take an existing, unassigned ticket, or the ticket-creation fields to file a new one assigned to your own role; either way you become its worker and are given a worktree for it, exactly like a transient worker's ticket, with the same plan-approval and merge-approval gates. When filing a new ticket and the workspace catalog has a configured option, workerModelId is required (VS-514) and omitting it is refused with every configured option listed. Refused if you already hold a ticket, or if the given ticket already has a worker or belongs to a different role.",
     handler: async (ctx, i) => {
       const sessionId = requireOwnSession(ctx);
-      const profile=ctx.ws.ctx.db.get<Employee>('SELECT * FROM employees WHERE id=?',[sessionId]);
-      const customModel = profile && svc(ctx).workers.get(sessionId).employeeModel;
-      if(profile){
-        const wakeIds = new Set(svc(ctx).runs.get(ctx.claims.runId).wakeupIds);
-        const claimed = svc(ctx).wake.listForAgent(sessionId, ['claimed']).filter(w => wakeIds.has(w.id));
-        if(!flattenWakes(claimed).some(w=>w.source==='human_message')||i.autoMerge)throw new OcError('forbidden','Personal implementation requires a human request and normal approval gates.');
-        i.workerModelId??=svc(ctx).workers.get(sessionId).workerModelId;
-      }
       if (i.ticketId) return svc(ctx).workers.takeTicketForSession(ctx.actor, sessionId, { ticketId: i.ticketId });
       if (!i.kind || !i.title) throw new OcError('validation', 'kind and title are required to file a new ticket');
       return svc(ctx).workers.takeTicketForSession(ctx.actor, sessionId, {
         projectId: ctx.claims.projectId, kind: i.kind, title: i.title, description: i.description,
         summary: i.summary, priority: i.priority, parentId: i.parentId, blockedBy: i.blockedBy,
-        autoMerge: i.autoMerge, landingBranch: i.landingBranch, workerModelId: customModel ? null : chooseWorkerModel(ctx, i.workerModelId),
+        autoMerge: i.autoMerge, landingBranch: i.landingBranch, workerModelId: chooseWorkerModel(ctx, i.workerModelId),
       });
     },
   },
@@ -1020,7 +1035,10 @@ export const TOOLS: ToolDef[] = [
   {
     name: 'weave_role_list', scope: 'weaver', input: z.object({ projectId: z.string().optional() }),
     description: 'Roles, optionally per project, with status and worker counts.',
-    handler: (ctx, i) => svc(ctx).roles.list(i.projectId),
+    handler: (ctx, i) => {
+      const reserved = new Set(ctx.ws.ctx.db.all<{roleId:string}>('SELECT role_id FROM employees').map(r => r.roleId));
+      return svc(ctx).roles.list(i.projectId).filter(role => !reserved.has(role.id));
+    },
   },
   {
     name: 'weave_role_get', scope: 'weaver', input: z.object({ id: z.string().min(1) }),
@@ -1580,8 +1598,12 @@ export function jsonSchemaFor(def: ToolDef): Record<string, unknown> {
 }
 export interface ToolListEntry { name: string; description: string; inputSchema: Record<string, unknown> }
 /** The full tool list an MCP `tools/list` (or the CLI's `GET /tools`) should show: core tools plus this workspace's own plugin tools, scope-filtered (VS-334). */
-export function toolListFor(kind: AgentKind, ws: WorkspaceRuntime, firstTurn = false): ToolListEntry[] {
-  const core = toolsFor(kind, firstTurn).map((d) => ({ name: d.name, description: d.description, inputSchema: jsonSchemaFor(d) }));
+const implementationTools = new Set(['weave_session_take_ticket','weave_ticket_transition','weave_ticket_checkout','weave_ticket_release','weave_ticket_work_product','weave_ticket_merge_done','weave_ticket_open_pull_request','weave_worktree_status']);
+function employeeBlocked(name:string, kind:AgentKind, ws:WorkspaceRuntime, agentId?:string){
+  return kind==='session' && agentId && implementationTools.has(name) && ws.ctx.db.get('SELECT id FROM employees WHERE id=?',[agentId]);
+}
+export function toolListFor(kind: AgentKind, ws: WorkspaceRuntime, firstTurn = false, agentId?:string): ToolListEntry[] {
+  const core = toolsFor(kind, firstTurn).filter(d=>!employeeBlocked(d.name,kind,ws,agentId)).map((d) => ({ name: d.name, description: d.description, inputSchema: jsonSchemaFor(d) }));
   // VS-462: a first-turn run never sees a workspace plugin tool — its surface is the fixed list.
   if (firstTurn) return core;
   const plugin = ws.ctx.plugins.tools
@@ -1593,6 +1615,7 @@ export function toolListFor(kind: AgentKind, ws: WorkspaceRuntime, firstTurn = f
 /** Dispatch one tool call. Never throws: every failure comes back as `{ ok: false, error }`. */
 export async function runTool(name: string, ctx: ToolCtx, rawInput: unknown): Promise<ToolResult<unknown>> {
   try {
+    if(employeeBlocked(name,ctx.claims.agentKind,ctx.ws,ctx.claims.agentId)) throw new OcError('forbidden','Employees monitor deployments. Engineering roles implement tickets.');
     const def = BY_NAME.get(name);
     if (def) {
       if (!toolNamesFor(ctx.claims.agentKind, undefined, ctx.claims.firstTurn).includes(name)) {

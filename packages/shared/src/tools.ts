@@ -32,7 +32,7 @@ export const WORKER_ONLY_TOOLS = ['weave_ticket_create', 'weave_schedule_wakeup'
  * ticket's worker in one atomic call, then gets a worktree for it, without going through the
  * weaver-only `weave_ticket_assign` or spawning a second, `kind='worker'` agent.
  */
-export const SESSION_ONLY_TOOLS = ['weave_session_take_ticket', 'weave_employee_duties', 'weave_employee_project', 'weave_employee_playbook'] as const;
+export const SESSION_ONLY_TOOLS = ['weave_session_take_ticket', 'weave_employee_duties', 'weave_employee_project', 'weave_employee_playbook','weave_employee_assets','weave_employee_operations','weave_employee_watch'] as const;
 /**
  * VS-398: the read-only planning agent's whole tool surface — never `COMMON_TOOLS` plus
  * subtractions, since most of `COMMON_TOOLS` is ticket- or worktree-shaped and a planner has neither.

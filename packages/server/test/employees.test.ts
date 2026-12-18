@@ -4,6 +4,14 @@ import { DutySpec, EmployeeProfile, type Employee } from '@weave-ai/shared';
 import { addressed } from '../src/employeeLoop.js';
 
 describe('Employee schedules', () => {
+  it('skips weekends and retains a one-time UTC instant', () => {
+    const from = new Date('2026-12-18T16:00:00Z');
+    expect(nextDuty(DutySpec.parse({ cadence: 'weekdays', instruction: 'Check' }), 'Europe/Copenhagen', from)).toBe(
+      '2026-12-21T08:00:00.000Z',
+    );
+    const at = '2026-12-19T13:00:00.000Z';
+    expect(nextDuty(DutySpec.parse({ cadence: 'once', at, instruction: 'Report' }), 'UTC', from)).toBe(at);
+  });
   it('runs at the local wall clock through DST and clamps short months', () => {
     const tz = 'Europe/Copenhagen';
     const next = (cadence: string, day: number, from: string) =>
@@ -90,7 +98,11 @@ it('hires into a real workspace, stores no visible bot token, alerts only on hea
     expect(res.status, raw).toBe(200);
     const e = employee(ctx, JSON.parse(raw).id);
     expect(e.username).toBe('MiraBot');
-    expect(employeeView(ctx, services, e).employeeModel).toEqual({runtime:'claude',model:'example-model',effort:'high'});
+    expect(employeeView(ctx, services, e).employeeModel).toEqual({
+      runtime: 'claude',
+      model: 'example-model',
+      effort: 'high',
+    });
     expect(services.wake.listForAgent(e.id, ['queued'])).toHaveLength(1);
     const spec = DutySpec.parse({ cadence: 'interval', instruction: 'Health', probe: 'https://example.test/health' });
     expect(() => saveDuty(ctx, e, spec, undefined, true)).toThrow(/owner/);
@@ -112,5 +124,121 @@ it('hires into a real workspace, stores no visible bot token, alerts only on hea
     await services.jobs.stop();
     h.cleanup();
     vi.unstubAllGlobals();
+  }
+});
+
+import { receiveHook } from '../src/employeeHook.js';
+import { toolListFor } from '../src/tools.js';
+import { dispatchEmployee, employeeAsset } from '@weave-ai/core';
+import type { EmployeeDuty } from '@weave-ai/shared';
+
+it('separates operations from engineering, serializes assignments and deduplicates authenticated events and landings', async () => {
+  const h = makeHarness(),
+    { ctx, db } = h;
+  ctx.registries.runtimes.set('claude', new FakeRuntime());
+  const services = createCore(ctx),
+    loop = new EmployeeLoop(ctx, services);
+  const ws = { id: ctx.workspaceId, ctx, services, channels: null, push: null, webhooks: null };
+  const app = new Hono<AppEnv>();
+  const actor = { kind: 'human' as const, id: 'owner' };
+  app.use('*', async (c, next) => {
+    c.set('ws', ws);
+    c.set('actor', actor);
+    await next();
+  });
+  app.route('/employees', employeeRoutes());
+  app.post('/hooks/:ws/:id', (c) => receiveHook(c, { workspaces: new Map([['test', ws]]) }));
+  const post = (path: string, data: unknown) =>
+    app.request('/employees/' + path, { method: 'POST', body: JSON.stringify(data) });
+  try {
+    const res = await post('new/settings', {
+      projectId: h.projectId,
+      profile: { name: 'Mira', position: 'Operations', instructions: 'Check exports' },
+    });
+    const e = employee(ctx, ((await res.json()) as Employee).id);
+    const names = toolListFor('session', ws, false, e.id).map((t) => t.name);
+    expect(names).toContain('weave_ticket_create');
+    expect(names).not.toContain('weave_session_take_ticket');
+    expect(names).not.toContain('weave_ticket_transition');
+    expect((await post(e.id + '/implement', {})).status).toBe(404);
+    const t = services.tickets.create(actor, { projectId: h.projectId, title: 'Repair pipeline', kind: 'task' });
+    expect((await post(e.id + '/watch', { ticketId: t.identifier })).status).toBe(200);
+    expect(services.tickets.get(t.id).workerId).toBeNull();
+    const duty = (id: string) => db.get<EmployeeDuty>('SELECT * FROM employee_duties WHERE id=?', [id])!;
+    const { id } = saveDuty(ctx, e, DutySpec.parse({ cadence: 'webhook', instruction: 'Inspect' }));
+    const key = ((await (await post(e.id + '/duties/' + id + '/key', {})).json()) as { key: string }).key;
+    const hook = (token: string) =>
+      app.request('/hooks/test/' + id, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + token, 'Idempotency-Key': 'xyz' },
+        body: 'build complete',
+      });
+    expect((await hook('bad')).status).toBe(401);
+    expect((await hook(key)).status).toBe(202);
+    expect((await hook(key)).status).toBe(202);
+    expect(employeeView(ctx, services, e).pending).toBe(1);
+    const schedule = saveDuty(ctx, e, DutySpec.parse({ cadence: 'interval', instruction: 'Daily review' }));
+    await loop.check(e, duty(schedule.id));
+    saveDuty(ctx, e, DutySpec.parse({ cadence: 'landing', instruction: 'Deploy', watchedOnly: true }));
+    db.update('tickets', t.id, { status: 'done', completedAt: new Date().toISOString() });
+    loop.tick();
+    expect(employeeView(ctx, services, e).queue.some((q) => q.task.startsWith('Deploy'))).toBe(false);
+    db.update('tickets', t.id, { deliveryJson: { merged: true, mergeCommit: 'abc123456' } });
+    loop.tick();
+    loop.tick();
+    const list = () => employeeView(ctx, services, e).queue;
+    expect(list().filter((q) => q.task.startsWith('Deploy'))).toHaveLength(1);
+    expect(list().every((q) => q.status === 'pending')).toBe(true);
+    db.run("UPDATE wakeups SET status='completed' WHERE agent_id=?", [e.id]);
+    dispatchEmployee(ctx, services, e);
+    dispatchEmployee(ctx, services, e);
+    expect(list().filter((q) => q.status === 'dispatched')).toHaveLength(1);
+    expect(list().find((q) => q.status === 'dispatched')!.task).toContain('build complete');
+    db.run("UPDATE wakeups SET status='completed' WHERE agent_id=?", [e.id]);
+    dispatchEmployee(ctx, services, e);
+    expect(list().find((q) => q.task === 'Daily review')!.status).toBe('dispatched');
+    expect(list().find((q) => q.task.includes('build complete'))!.status).toBe('unverified');
+    const name = 'scripts/check.sh';
+    const asset = employeeAsset(ctx, e, name, 'echo 42');
+    const spec = DutySpec.parse({
+      cadence: 'interval',
+      minutes: 1,
+      script: name,
+      instruction: 'Check queue',
+      compare: 'gt',
+      threshold: 30,
+      investigate: true,
+      sustain: 1,
+      escalate: 1,
+    });
+    expect(() => saveDuty(ctx, e, spec)).toThrow(/review/);
+    expect((await post(e.id + '/assets', { name, approve: true, revision: asset.revision })).status).toBe(200);
+    const monitor = saveDuty(ctx, e, spec, undefined, true);
+    const sample = () => loop.check(e, duty(monitor.id));
+    await sample();
+    expect(duty(monitor.id).health).toBe('pending');
+    db.update('employee_duties', monitor.id, { failedSince: '2020-01-01T00:00:00Z' });
+    await sample();
+    await sample();
+    expect(duty(monitor.id).outcome).toBe('Metric 42');
+    expect(employeeView(ctx, services, e).incidents).toHaveLength(1);
+    expect(list().filter((q) => q.task.startsWith('Investigate'))).toHaveLength(1);
+    db.update('employee_incidents', employeeView(ctx, services, e).incidents[0]!.id, { openedAt: '2020-01-01T00:00:00Z' });
+    const resumed = new EmployeeLoop(ctx, services);
+    resumed.tick();
+    await resumed.stop();
+    expect(employeeView(ctx, services, e).incidents[0]!.escalatedAt).toBeTruthy();
+    const changed = employeeAsset(ctx, e, name, 'echo 10');
+    expect(changed.approved).toBeNull();
+    await sample();
+    expect(duty(monitor.id).outcome).toBe('Script needs review');
+    await post(e.id + '/assets', { name, approve: true, revision: changed.revision });
+    await sample();
+    expect(employeeView(ctx, services, e).incidents[0]!.resolvedAt).toBeTruthy();
+    expect(list().find((q) => q.task.startsWith('Investigate'))!.status).toBe('cancelled');
+  } finally {
+    await loop.stop();
+    await services.jobs.stop();
+    h.cleanup();
   }
 });

@@ -1,3 +1,4 @@
+import { randomBytes, createHash } from 'node:crypto';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { newId, nowIso } from '@weave-ai/db';
@@ -9,11 +10,13 @@ import {
   employeeActivity,
   saveDuty,
   nextDuty,
+  watchTicket,
+  employeeAsset,
+  eventDuty,
+  cancelDuty,
 } from '@weave-ai/core';
 import {
   ModelSettingSchema,
-  TICKET_PRIORITIES,
-  TICKET_KINDS,
   DutySpec,
   EmployeeProfile,
   RoleSpecSchema,
@@ -114,7 +117,10 @@ export function employeeRoutes() {
     } else {
       id = old.id;
       const current = s.workers.get(id);
-      if (workerModelId !== undefined && (workerModelId !== current.workerModelId || (current.employeeModel && !employeeModel)))
+      if (
+        workerModelId !== undefined &&
+        (workerModelId !== current.workerModelId || (current.employeeModel && !employeeModel))
+      )
         await s.workers.setSessionOption(actor, id, workerModelId);
       if (
         old.profile.name !== profile.name ||
@@ -152,8 +158,11 @@ export function employeeRoutes() {
     });
     db.update('agents', id, {
       name: profile.name,
-      ...(employeeModel ? {employeeModelJson: employeeModel, runtimeId: employeeModel.runtime, workerModelId: null}
-        : employeeModel === null || workerModelId !== undefined ? {employeeModelJson: null} : {}),
+      ...(employeeModel
+        ? { employeeModelJson: employeeModel, runtimeId: employeeModel.runtime, workerModelId: null }
+        : employeeModel === null || workerModelId !== undefined
+          ? { employeeModelJson: null }
+          : {}),
     });
     employeeActivity(ctx, id, old ? 'Updated profile' : 'Hired as ' + profile.position);
     const e = employee(ctx, id);
@@ -182,42 +191,53 @@ export function employeeRoutes() {
       action = c.req.param('action');
     if (!ctx.db.get('SELECT id FROM employee_duties WHERE id=? AND employee_id=?', [id, e.id]))
       throw new OcError('not_found', 'Unknown duty');
-    if (action === 'remove') ctx.db.run('DELETE FROM employee_duties WHERE id=?', [id]);
-    else if (action === 'run') ctx.db.update('employee_duties', id, { nextAt: nowIso() });
-    else throw new OcError('validation', 'Unknown action');
+    if (action === 'remove') {
+      cancelDuty(ctx, id);
+      ctx.db.run('DELETE FROM employee_duties WHERE id=?', [id]);
+    } else if (action === 'key') {
+      const d = ctx.db.get<EmployeeDuty>('SELECT * FROM employee_duties WHERE id=?', [id])!;
+      if (d.spec.cadence !== 'webhook') throw new OcError('validation', 'Choose a webhook');
+      const key = randomBytes(32).toString('hex');
+      ctx.db.run('INSERT OR REPLACE INTO employee_hooks(id,digest) VALUES(?,?)', [
+        id,
+        createHash('sha256').update(key).digest('hex'),
+      ]);
+      employeeActivity(ctx, e.id, 'Issued webhook credential');
+      return c.json({ key });
+    } else if (action === 'run') {
+      const d = ctx.db.get<EmployeeDuty>('SELECT * FROM employee_duties WHERE id=?', [id])!;
+      if (eventDuty(d.spec) || !d.spec.enabled) throw new OcError('validation', 'Choose an enabled scheduled duty');
+      ctx.db.update('employee_duties', id, { nextAt: nowIso(), revision: newId() });
+    } else throw new OcError('validation', 'Unknown action');
     employeeActivity(ctx, e.id, action === 'remove' ? 'Removed responsibility' : 'Requested a check', { id });
     return c.json({ ok: true });
   });
-  app.post('/:id/implement', async (c) => {
-    const { ctx, services: s } = c.get('ws'),
-      actor = c.get('actor');
-    const input = await body(
+  app.post('/:id/watch', async (c) => {
+    const { ctx } = c.get('ws'),
+      e = employee(ctx, c.req.param('id'));
+    const i = await body(c, z.object({ ticketId: z.string(), watch: z.boolean().default(true) }));
+    return c.json(watchTicket(ctx, e, i.ticketId, i.watch));
+  });
+  app.post('/:id/assets', async (c) => {
+    const { ctx } = c.get('ws'),
+      e = employee(ctx, c.req.param('id'));
+    const i = await body(
       c,
-      z.union([
-        z.object({ ticketId: z.string().trim().min(1) }),
-        z.object({
-          title: z.string().trim().min(1),
-          description: z.string().default(''),
-          kind: z.enum(TICKET_KINDS).default('change'),
-          priority: z.enum(TICKET_PRIORITIES).default('medium'),
-        }),
-      ]),
+      z.object({
+        name: z.string(),
+        content: z.string().max(65536).optional(),
+        approve: z.boolean().optional(),
+        revision: z.string().optional(),
+      }),
     );
-    const e = employee(ctx, c.req.param('id')),
-      a = s.workers.get(e.id);
-    if (
-      a.status !== 'active' ||
-      a.ticketId ||
-      ctx.db.get("SELECT id FROM runs WHERE agent_id=? AND status='running'", [e.id])
-    )
-      throw new OcError('conflict', 'Wait until this employee is idle before assigning a ticket.');
-    const result = await s.workers.takeTicketForSession(
-      actor,
-      e.id,
-      'ticketId' in input ? input : { ...input, projectId: e.projectId, workerModelId: a.workerModelId ?? null },
-    );
-    employeeActivity(ctx, e.id, 'Took ownership of ' + result.ticket.identifier);
-    return c.json(result.ticket);
+    const a = employeeAsset(ctx, e, i.name, i.content);
+    if (i.approve !== undefined) {
+      if (!a.name.startsWith('scripts/') || i.revision !== a.revision || i.content !== undefined)
+        throw new OcError('conflict', 'Review the current script first');
+      ctx.db.update('employee_assets', a.id, { approved: i.approve ? a.revision : null });
+      employeeActivity(ctx, e.id, (i.approve ? 'Approved ' : 'Revoked ') + a.name, { revision: a.revision });
+    }
+    return c.json(employeeAsset(ctx, e, i.name));
   });
   app.post('/:id/state', async (c) => {
     const { ctx, services: s } = c.get('ws'),

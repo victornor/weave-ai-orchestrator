@@ -22,6 +22,7 @@ import { providerRoutes } from './routes/providers.js';
 import { mcpServerRoutes } from './routes/mcpServers.js';
 import { projectRoutes } from './routes/projects.js';
 import { jobRoutes } from './routes/jobs.js';
+import { receiveHook } from './employeeHook.js';
 import { employeeRoutes } from './routes/employees.js';
 import { roleRoutes } from './routes/roles.js';
 import { workerRoutes, conductorRoutes } from './routes/workers.js';
@@ -47,6 +48,7 @@ export function createApp(deps: AppDeps, admin: WorkspaceAdmin | null = null): H
   const app = new Hono<AppEnv>();
   app.onError(onError);
 
+  app.post('/employee-hooks/:ws/:id',c=>receiveHook(c,deps));
   app.use('/api/*', authMiddleware(deps));
   app.use('/mcp/*', authMiddleware(deps));
 

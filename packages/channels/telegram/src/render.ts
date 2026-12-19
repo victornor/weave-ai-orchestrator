@@ -6,11 +6,11 @@ export interface InlineButton { text: string; callback_data: string }
 export interface InlineKeyboardMarkup { inline_keyboard: InlineButton[][] }
 
 export interface TelegramCall {
-  method: 'sendMessage' | 'sendDocument';
+  method: 'sendMessage' | 'sendDocument' | 'sendPhoto' | 'sendVideo';
   params: Record<string, unknown>;
   /** Plain-text params used when MarkdownV2 parsing is rejected (HTTP 400). */
   fallback?: Record<string, unknown>;
-  file?: { field: 'document'; name: string; mime: string; data: Uint8Array };
+  file?: { field: 'document' | 'photo' | 'video'; name: string; mime: string; data: Uint8Array };
 }
 
 export interface RenderOptions {

@@ -20,6 +20,12 @@ During a Telegram reply the employee refreshes the typing indicator every three 
 
 The outbox retries failed sends with backoff. A network failure after Telegram accepts a send can cause a duplicate. Scheduled results and ticket notices go to the private chat. A message typed on the dashboard can also produce a private Telegram answer.
 
+### File and media replies
+
+Ask for a file in chat, for example “Collect the URLs and send them as links.csv, one URL per row” or “Send the chart as a photo and the results as JSON.” Employees can include up to four files of up to 10 MiB each per reply. PNG and JPEG images and MP4 videos use Telegram media previews. Ask for originals as documents to avoid Telegram compression. Other formats are sent as downloadable documents. A rejected preview can fall back to a document.
+
+Files are copied into the existing chat attachment store. Each Telegram upload has its own retry state. A group request sends to the same group and topic, visible to everyone there. Use private chat for sensitive exports. Mixed destinations and scheduled assignments use the owner's private chat. A disconnected bot leaves the attachments in the dashboard.
+
 ## Responsibilities and the queue
 
 Choose **Responsibilities** or ask the employee in chat. Verify that a corresponding row appears. **Allow edits to scheduled responsibilities** controls the employee's ability to maintain these rows. The loop checks every three seconds while the workspace, role and employee are active. A daemon outage stops checks. An overdue responsibility runs once on return.

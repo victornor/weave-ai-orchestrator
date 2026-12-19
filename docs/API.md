@@ -70,6 +70,7 @@ The workspace operator API uses the following paths under `/api/w/:ws`. See [Pro
 - `POST /employees/:id/watch` accepts `{ticketId,watch?}` in the employee's project. The default is to follow the ticket.
 - `POST /employees/:id/assets` accepts `{name,content?}` to read or replace a file. To approve or revoke a monitor script send `{name,revision,approve}` without content.
 - `POST /employees/:id/duties/:duty/key` rotates the webhook bearer key. Send events to `POST /employee-hooks/:ws/:duty` with that bearer key, a unique `Idempotency-Key` and up to 8192 bytes of data. Replays return 202 without another assignment. At 100 pending events per hook, retry new events later.
+- `weave_employee_send_files` is a final employee reply with `{body?,files:[{filename,text?}],asDocuments?}`. Inline text accepts up to 65,536 characters. Omit text to snapshot a finished regular file in the employee's `exports/` directory. Only simple filenames are accepted. The caller cannot supply a chat ID. The result indicates queuing, not confirmed receipt.
 - Employee sessions use `weave_employee_project`, `weave_employee_playbook`, `weave_employee_duties`, `weave_employee_assets`, `weave_employee_watch`, `weave_employee_operations` and `weave_ticket_create`. Project, role and worker identity come from the authenticated session. Employees cannot take tickets.
 
 ### Scheduled tasks (routines)

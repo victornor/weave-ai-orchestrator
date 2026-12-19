@@ -166,20 +166,78 @@ it('hires into a real workspace, stores no visible bot token, alerts only on hea
     vi.stubGlobal('fetch', async (url: string, opts: RequestInit) => {
       if (!url.endsWith('sendMessage')) return Response.json({ ok: true, result: [] });
       sent.push(JSON.parse(String(opts.body)));
-      if (sent.length === 2) return Response.json({ok:false, description:"Bad Request: can't parse entities"},{status:400});
-      return Response.json({ok:true,result:{}});
+      if (sent.length === 2)
+        return Response.json({ ok: false, description: "Bad Request: can't parse entities" }, { status: 400 });
+      return Response.json({ ok: true, result: {} });
     });
     const deliver = async () => {
-      await services.threads.outbound({ kind: 'agent', id: e.id }, e.threadId, '**Daily**: 12.5% `a_b`', { replyToMessageId: msg.id });
+      await services.threads.outbound({ kind: 'agent', id: e.id }, e.threadId, '**Daily**: 12.5% `a_b`', {
+        replyToMessageId: msg.id,
+      });
       loop.tick();
       await new Promise((resolve) => setImmediate(resolve));
     };
     db.run('UPDATE employee_delivery SET next_at=NULL');
     await deliver();
-    expect(sent[0]).toEqual({ chat_id: '-100', message_thread_id: 7, text: '*Daily*: 12\\.5% `a_b`', parse_mode: 'MarkdownV2' });
+    expect(sent[0]).toEqual({
+      chat_id: '-100',
+      message_thread_id: 7,
+      text: '*Daily*: 12\\.5% `a_b`',
+      parse_mode: 'MarkdownV2',
+    });
     await deliver();
     expect(sent).toHaveLength(3);
-    expect(sent[2]).toEqual({chat_id:'-100',message_thread_id:7,text:'**Daily**: 12.5% `a_b`'});
+    expect(sent[2]).toEqual({ chat_id: '-100', message_thread_id: 7, text: '**Daily**: 12.5% `a_b`' });
+
+    const uploads: { method: string; form: FormData }[] = [];
+    vi.stubGlobal('fetch', async (url: string, opts: RequestInit) => {
+      if (opts.body instanceof FormData) {
+        uploads.push({ method: url.split('/').pop()!, form: opts.body });
+        if (uploads.length === 2) return Response.json({ ok: false, description: 'bad photo' }, { status: 400 });
+        if (uploads.length === 4) return Response.json({ ok: false }, { status: 503 });
+      }
+      return Response.json({ ok: true, result: [] });
+    });
+    const files = ['text/csv', 'image/png', 'video/mp4'].map((mediaType, i) => ({
+      mediaType,
+      filename: ['results.csv', 'chart.png', 'demo.mp4'][i]!,
+      bytes: Buffer.from('data' + i),
+    }));
+    await services.threads.outbound({ kind: 'agent', id: e.id }, e.threadId, '', {
+      replyToMessageId: msg.id,
+      attachments: files,
+    });
+    const tick = async () => {
+      loop.tick();
+      await new Promise((resolve) => setImmediate(resolve));
+    };
+    await tick();
+    await tick();
+    await tick();
+    expect(uploads.map((u) => u.method)).toEqual(['sendDocument', 'sendPhoto', 'sendDocument', 'sendVideo']);
+    expect(uploads.every((u) => u.form.get('chat_id') === '-100' && u.form.get('message_thread_id') === '7')).toBe(true);
+    const csv = uploads[0]!.form.get('document') as File;
+    expect(csv.name).toBe('results.csv');
+    expect(await csv.text()).toBe('data0');
+    expect((uploads[2]!.form.get('document') as File).name).toBe('chart.png');
+    expect(db.all('SELECT attempts FROM employee_delivery WHERE attachment_id IS NOT NULL AND sent_at IS NULL')).toEqual([
+      { attempts: 1 },
+    ]);
+    db.run("UPDATE employee_delivery SET next_at='2000-01-01' WHERE attachment_id IS NOT NULL AND sent_at IS NULL");
+    await tick();
+    expect(uploads[4]!.method).toBe('sendVideo');
+    expect((uploads[4]!.form.get('video') as File).name).toBe('demo.mp4');
+    const dm = await services.threads.inbound({ kind: 'human', id: '42' }, e.threadId, 'private');
+    db.insert('employee_inbound', { id: dm.id, chat: '42', topic: null });
+    await services.threads.outbound({ kind: 'agent', id: e.id }, e.threadId, '', {
+      defaultReplyToMessageIds: [dm.id, msg.id],
+      attachments: [files[1]!],
+      asDocuments: true,
+    });
+    await tick();
+    expect(uploads[5]!.method).toBe('sendDocument');
+    expect(uploads[5]!.form.get('chat_id')).toBe('42');
+    expect(uploads[5]!.form.has('message_thread_id')).toBe(false);
     expect((await post(e.id + '/state', { state: 'paused' })).status).toBe(200);
     expect(services.workers.get(e.id).status).toBe('paused');
   } finally {

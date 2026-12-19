@@ -3,6 +3,7 @@
  * and `POST /api/w/:ws/agent/tools/:tool` for the `weave` CLI. Every tool returns a `ToolResult`;
  * nothing throws to the client.
  */
+import { employeeFilesInput, sendEmployeeFiles } from './employeeFiles.js';
 import { employee, saveDuty, employeeActivity, operations, employeeAsset, watchTicket } from '@weave-ai/core';
 import { DutySpec, type Employee } from '@weave-ai/shared';
 import { execFile } from 'node:child_process';
@@ -974,6 +975,11 @@ export const TOOLS: ToolDef[] = [
       const roles=ctx.ws.ctx.db.all("SELECT id,name FROM roles WHERE project_id=? AND status='active' AND id NOT IN (SELECT role_id FROM employees)",[e.projectId]);
       return {text:stdout.slice(0,60000),truncated:stdout.length>60000,roles};
     },
+  },
+  {
+    name: 'weave_employee_send_files', scope: 'session', input: employeeFilesInput,
+    description: 'Final reply with 1–4 files, up to 10 MiB each. For small text, CSV or JSON give filename and text. Otherwise create exports/ under your working directory, write files there and give filenames only. JPEG, PNG and MP4 are displayed inline on Telegram unless asDocuments is true. Include the complete response in body. Call once, only for requested or relevant outputs. Never send secrets. Group files are visible to the entire group.',
+    handler: sendEmployeeFiles,
   },
   {
     name:'weave_employee_watch', scope:'session',input:z.object({ticketId:z.string().min(1),watch:z.boolean().default(true)}),

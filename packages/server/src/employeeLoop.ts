@@ -1,4 +1,4 @@
-import { TelegramClient, isParseError, toMarkdownV2, type MappedError } from '@weave-ai/channel-telegram';
+import { TelegramClient, isParseError, toMarkdownV2, type TelegramCall, type MappedError } from '@weave-ai/channel-telegram';
 import { measure } from './employeeMonitor.js';
 import {
   flattenWakes,
@@ -52,7 +52,15 @@ export function addressed(e: Employee, m: Message) {
   if (mentions.length) return mentions.every((name) => name === e.username?.toLowerCase());
   return !!reply?.is_bot && String(reply.id) === e.botId;
 }
-type Delivery = { id: string; chat: string; topic: number | null; body: string; attempts: number };
+type Delivery = {
+  attachmentId: string | null;
+  asDocument: number;
+  id: string;
+  chat: string;
+  topic: number | null;
+  body: string;
+  attempts: number;
+};
 export class EmployeeLoop {
   private timer?: NodeJS.Timeout;
   private work = new Map<string, Promise<void>>();
@@ -369,6 +377,33 @@ export class EmployeeLoop {
         });
     }
   }
+  private async upload(e: Employee, row: Delivery, client: TelegramClient, params: Record<string, unknown>) {
+    const { attachment, bytes } = this.services.threads.attachment(e.threadId, row.attachmentId!);
+    const mime = attachment.mediaType;
+    const field = row.asDocument
+      ? 'document'
+      : mime === 'video/mp4'
+        ? 'video'
+        : mime === 'image/jpeg' || mime === 'image/png'
+          ? 'photo'
+          : 'document';
+    const upload = (kind: NonNullable<TelegramCall['file']>['field']) =>
+      client.upload(
+        {
+          method: kind === 'photo' ? 'sendPhoto' : kind === 'video' ? 'sendVideo' : 'sendDocument',
+          params,
+          file: { field: kind, name: attachment.filename, mime, data: bytes },
+        },
+        { signal: this.stopSignal.signal, timeoutMs: 90000 },
+      );
+    try {
+      await upload(field);
+    } catch (error) {
+      // Only a definitive rejection can safely fall back to the original file.
+      if (field === 'document' || (error as MappedError).status !== 400 || !this.current(e)) throw error;
+      await upload('document');
+    }
+  }
   private async send(e: Employee, client: TelegramClient) {
     const { db } = this.ctx;
     const row = db.get<Delivery>('SELECT * FROM employee_delivery WHERE employee_id=? AND next_at<=? ORDER BY id LIMIT 1', [
@@ -378,16 +413,26 @@ export class EmployeeLoop {
     if (!row || ![e.profile.owner, e.profile.group].includes(row.chat)) return;
     try {
       const routing = { chat_id: row.chat, ...(row.topic ? { message_thread_id: row.topic } : {}) };
-      const options = { signal: this.stopSignal.signal };
-      try {
-        await client.call('sendMessage', {
-          ...routing, text: toMarkdownV2(row.body), parse_mode: 'MarkdownV2',
-        }, options);
-      } catch (error) {
-        // A parse rejection guarantees the first attempt didn't post a message.
-        const mapped = error as MappedError;
-        if (!isParseError(mapped.status, mapped.message)) throw error;
-        await client.call('sendMessage', { ...routing, text: row.body }, options);
+      if (row.attachmentId) {
+        await this.upload(e, row, client, routing);
+      } else {
+        const options = { signal: this.stopSignal.signal };
+        try {
+          await client.call(
+            'sendMessage',
+            {
+              ...routing,
+              text: toMarkdownV2(row.body),
+              parse_mode: 'MarkdownV2',
+            },
+            options,
+          );
+        } catch (error) {
+          // A parse rejection guarantees the first attempt didn't post a message.
+          const mapped = error as MappedError;
+          if (!isParseError(mapped.status, mapped.message)) throw error;
+          await client.call('sendMessage', { ...routing, text: row.body }, options);
+        }
       }
       db.update('employee_delivery', row.id, { sentAt: nowIso(), nextAt: null });
     } catch {

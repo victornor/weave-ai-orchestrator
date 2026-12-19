@@ -144,9 +144,17 @@ export function saveDuty(ctx: WorkspaceContext, e: Employee, spec: DutySpec, id?
 
 // Called in the same transaction that persists the dashboard answer. A mixed
 // turn (e.g. private plus group) must never be broadcast to the group.
-export function queueEmployeeReply(ctx: WorkspaceContext, threadId: string, id: string, body: string, targets: string[]) {
+export function queueEmployeeReply(
+  ctx: WorkspaceContext,
+  threadId: string,
+  id: string,
+  body: string,
+  targets: string[],
+  files: { id: string }[] = [],
+  asDocuments = false,
+) {
   const e = ctx.db.get<Employee>('SELECT * FROM employees WHERE thread_id=? AND bot_id IS NOT NULL', [threadId]);
-  if (!e || !body || e.state !== 'active') return;
+  if (!e || (!body && !files.length) || e.state !== 'active') return;
   const routes = targets.map((t) =>
     ctx.db.get<{ chat: string; topic: number | null }>('SELECT chat,topic FROM employee_inbound WHERE id=?', [t]),
   );
@@ -156,15 +164,19 @@ export function queueEmployeeReply(ctx: WorkspaceContext, threadId: string, id: 
       ? first
       : null;
   const chars = Array.from(body);
-  for (let i = 0; i < chars.length; i += 3800)
+  const enqueue = (i: number, text: string, attachmentId: string | null) =>
     ctx.db.insert('employee_delivery', {
       id: id + '-' + String(i).padStart(10, '0'),
       employeeId: e.id,
       chat: group?.chat ?? e.profile.owner,
       topic: group?.topic ?? null,
-      body: chars.slice(i, i + 3800).join(''),
+      body: text,
+      attachmentId,
+      asDocument: asDocuments ? 1 : 0,
       nextAt: nowIso(),
     });
+  for (let i = 0; i < chars.length; i += 3800) enqueue(i, chars.slice(i, i + 3800).join(''), null);
+  files.forEach((file, i) => enqueue(chars.length + i, '', file.id));
 }
 
 export function eventDuty(s: DutySpec) {

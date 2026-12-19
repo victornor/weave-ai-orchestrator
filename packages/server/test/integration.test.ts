@@ -2,7 +2,7 @@
  * End-to-end against the real core services (not the fakes), so route wiring and service
  * signatures stay honest. Uses core's own test harness for the temp workspace.
  */
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -278,7 +278,7 @@ describe('real core services over HTTP', () => {
       return (await res.json()).result;
     };
     const names = (await rpc('tools/list', {})).tools.map((t: {name: string}) => t.name);
-    expect(names.filter((n: string) => n.startsWith('weave_employee_'))).toHaveLength(6);
+    expect(names.filter((n: string) => n.startsWith('weave_employee_'))).toHaveLength(7);
     expect(names).not.toContain('weave_session_take_ticket');
     const call = (name: string, args: unknown) => rpc('tools/call', { name, arguments: args });
     const duty = await call('weave_employee_duties', { spec: { instruction: 'Report', cadence: 'daily' } });
@@ -289,6 +289,40 @@ describe('real core services over HTTP', () => {
     expect((await call('weave_session_take_ticket', {title:'Forbidden',kind:'task'})).isError).toBe(true);
     const rest = await app.request(base + '/agent/tools', { headers });
     expect((await rest.json()).map((t: {name:string}) => t.name)).toEqual(names);
+    // A real employee turn, including an originating Telegram topic.
+    const { db } = harness;
+    const services = deps.workspaces.get(harness.workspaceId)!.services;
+    db.update('employees', e.id, { botId: '123', profileJson: { ...e.profile, owner: '42', group: '-100' } });
+    const msg = await services.threads.inbound({kind:'human',id:'42'}, e.threadId, 'Export this data');
+    db.insert('employee_inbound', {id:msg.id,chat:'-100',topic:7});
+    const wakes = services.wake.listForAgent(e.id,['queued']);
+    const home = services.workers.get(e.id).homePath;
+    db.insert('runs', {
+      id:'run_employee', workspaceId:harness.workspaceId, agentId:e.id, status:'running', runtimeId:'claude',
+      turnEpoch:1, cwd:home, wakeupIdsJson:wakes.map(w=>w.id), createdAt:new Date().toISOString(),
+    });
+    for (const w of wakes) db.update('wakeups',w.id,{status:'claimed',runId:'run_employee'});
+    const dir = join(home, 'exports');
+    mkdirSync(dir, {recursive:true});
+    writeFileSync(join(dir,'chart.png'), Buffer.from('89504e470d0a1a0a','hex'));
+    symlinkSync(join(dir,'chart.png'), join(dir,'linked.png'));
+    const send = (files: unknown[]) => call('weave_employee_send_files',{files});
+    for (const filename of ['../AGENTS.md','.env','linked.png','missing.csv']) {
+      expect((await send([{filename:'ok.txt',text:'ok'},{filename}])).isError).toBe(true);
+    }
+    expect(db.all('SELECT id FROM employee_delivery')).toHaveLength(0);
+    const queued = await send([{filename:'urls.csv',text:'url\nhttps://example.com'},{filename:'chart.png'},
+      {filename:'results.json',text:'{"count":1}'},{filename:'list.txt',text:'one'}]);
+    expect(queued.structuredContent.data.telegram).toBe('queued');
+    rmSync(join(dir,'chart.png'));
+    const rows = db.all<{chat:string;topic:number;attachmentId:string}>('SELECT * FROM employee_delivery ORDER BY id');
+    expect(rows).toHaveLength(4);
+    expect(rows.every(r=>r.chat==='-100' && r.topic===7)).toBe(true);
+    const copies = rows.map(r=>services.threads.attachment(e.threadId,r.attachmentId));
+    expect(copies.map(c=>c.attachment.mediaType)).toEqual(['text/csv','image/png','application/json','text/plain']);
+    expect(copies[1]!.bytes.toString('hex')).toBe('89504e470d0a1a0a');
+    expect((await send([{filename:'other.txt',text:'duplicate'}])).isError).toBe(true);
+
   });
 
   it('serves an agent tool call backed by real services', async () => {

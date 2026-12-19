@@ -162,8 +162,8 @@ function Profile({
         <Field label="Ticket permissions">
           <select className={field} name="tickets" defaultValue={p?.tickets ?? 'file'}>
             <option value="observe">Observe only</option>
-            <option value="file">File unassigned tickets</option>
-            <option value="delegate">File and delegate</option>
+            <option value="file">Propose unassigned tickets</option>
+            <option value="delegate">Propose tickets with an engineering role</option>
           </select>
         </Field>
         <Field label="Time zone">
@@ -596,6 +596,25 @@ function Card({ e, project, edit }: { e: EmployeeView; project: string; edit: ()
           Open chat
         </A>
       </div>
+      {e.proposals.map((p) => (
+        <div key={p.id} className="space-y-2 p-3 text-meta">
+          <p className="ac-label">Ticket approval · expires {new Date(p.expiresAt).toLocaleString()}</p>
+          <p className="whitespace-pre-wrap break-words text-text-2">{p.question}</p>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={paused || action.isPending}
+              onClick={() => run('proposals/' + p.id, { decision: 'approve' })}
+            >
+              Approve and file
+            </Button>
+            <Button size="sm" disabled={action.isPending} onClick={() => run('proposals/' + p.id, { decision: 'decline' })}>
+              Decline
+            </Button>
+          </div>
+        </div>
+      ))}
       {e.error && <p className="p-3 text-meta text-failed">{e.error}</p>}
       <div className="flex flex-wrap gap-1 p-2">
         {['Responsibilities', 'Tickets', 'Operations', 'Workspace', 'Activity', 'Knowledge', 'About'].map((t, i) => (

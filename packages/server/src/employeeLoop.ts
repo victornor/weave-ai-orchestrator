@@ -1,6 +1,7 @@
 import { TelegramClient, isParseError, toMarkdownV2, type TelegramCall, type MappedError } from '@weave-ai/channel-telegram';
 import { measure } from './employeeMonitor.js';
 import {
+  decideTicket,
   flattenWakes,
   queueAssignment,
   dispatchEmployee,
@@ -22,7 +23,7 @@ type Message = {
   sender_chat?: unknown;
   forward_origin?: unknown;
   via_bot?: unknown;
-  reply_to_message?: { from?: { id: number; is_bot?: boolean } };
+  reply_to_message?: { message_id?: number; from?: { id: number; is_bot?: boolean } };
 };
 export function addressed(e: Employee, m: Message) {
   if (
@@ -52,7 +53,21 @@ export function addressed(e: Employee, m: Message) {
   if (mentions.length) return mentions.every((name) => name === e.username?.toLowerCase());
   return !!reply?.is_bot && String(reply.id) === e.botId;
 }
+export function ticketAnswer(text: string): boolean | null {
+  const answer = text
+    .trim()
+    .toLowerCase()
+    .replace(/[,!.]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (/^(?:no|no thanks|decline|reject|do not file|don't file|cancel)$/.test(answer)) return false;
+  if (/^(?:yes|yeah|sure|approved?|i approve|go ahead|yes please|yes go ahead)$/.test(answer)) return true;
+  return /^(?:(?:yes|yeah|sure|please) )*(?:go ahead (?:and )?)?file (?:it|(?:a|the|this|that) ticket)$/.test(answer)
+    ? true
+    : null;
+}
 type Delivery = {
+  proposalId: string | null;
   attachmentId: string | null;
   asDocument: number;
   id: string;
@@ -311,7 +326,7 @@ export class EmployeeLoop {
                   id +
                   ' if still open. ' +
                   summary +
-                  '. Follow the approved recovery procedure, file engineering defects and report evidence.',
+                  '. Follow the approved recovery procedure, propose tickets for engineering defects and report evidence.',
                 d.id,
               );
           }
@@ -344,6 +359,40 @@ export class EmployeeLoop {
     });
     if (message) await this.notice(e, message);
   }
+  private async decide(e: Employee, client: TelegramClient, chat: string, messageId: number, approve: boolean, id?: string) {
+    if (!this.current(e) || ![e.profile.owner, e.profile.group].includes(chat)) return null;
+    const proposal = this.ctx.db.get<{ id: string; question: string; state: string }>(
+      `SELECT p.id,p.question,p.state FROM employee_ticket_proposals p
+      JOIN employee_delivery d ON d.proposal_id=p.id
+      WHERE p.employee_id=? AND p.telegram_message_id=? AND d.chat=? AND d.sent_at IS NOT NULL`,
+      [e.id, messageId, chat],
+    );
+    if (!proposal || (id && id !== proposal.id)) return null;
+    if (proposal.state !== 'pending') return 'Already decided.';
+    let result: string;
+    try {
+      const decision = decideTicket(
+        this.ctx,
+        this.services,
+        { kind: 'human', id: e.profile.owner },
+        e.id,
+        proposal.id,
+        approve,
+      );
+      result = decision.identifier ? 'Approved and filed ' + decision.identifier : 'Declined. No ticket filed.';
+    } catch {
+      return 'Could not apply this decision. Check permissions and expiry in Weave.';
+    }
+    await client
+      .editMessageText(
+        chat,
+        String(messageId),
+        result + '\n\n' + proposal.question.split('\n\n').slice(1, -1).join('\n\n'),
+        { replyMarkup: { inline_keyboard: [] }, signal: this.stopSignal.signal },
+      )
+      .catch(() => undefined);
+    return result;
+  }
   private async receive(e: Employee, client: TelegramClient) {
     const { db } = this.ctx;
     try {
@@ -352,8 +401,33 @@ export class EmployeeLoop {
       if (e.error) db.update('employees', e.id, { error: null });
       for (const u of updates) {
         if (!this.current(e)) return;
+        const cb = u.callback_query;
+        const pressed = cb?.data?.match(/^ticket:(approve|decline):([A-Za-z0-9]+)$/);
+        if (cb && pressed) {
+          const msg = cb.message;
+          const ok = msg && !cb.from.is_bot && String(cb.from.id) === e.profile.owner && String(msg.from?.id) === e.botId;
+          const feedback = ok
+            ? await this.decide(e, client, String(msg.chat.id), msg.message_id, pressed[1] === 'approve', pressed[2])
+            : null;
+          await client
+            .answerCallbackQuery(
+              cb.id,
+              feedback ?? 'Only the owner can decide on the original proposal.',
+              this.stopSignal.signal,
+            )
+            .catch(() => undefined);
+        }
         const m = u.message as Message | undefined;
         if (m && addressed(e, m)) {
+          const answer = ticketAnswer(m.text ?? '');
+          const reply = m.reply_to_message;
+          if (answer !== null && reply?.message_id && String(reply.from?.id) === e.botId) {
+            const result = await this.decide(e, client, String(m.chat.id), reply.message_id, answer);
+            if (result) {
+              db.update('employees', e.id, { cursor: u.update_id + 1 });
+              continue;
+            }
+          }
           const a = this.services.workers.get(e.id);
           if (a.status === 'paused') return;
           const key = 'telegram:' + e.botId + ':' + u.update_id;
@@ -413,7 +487,34 @@ export class EmployeeLoop {
     if (!row || ![e.profile.owner, e.profile.group].includes(row.chat)) return;
     try {
       const routing = { chat_id: row.chat, ...(row.topic ? { message_thread_id: row.topic } : {}) };
-      if (row.attachmentId) {
+      if (row.proposalId) {
+        const pending = db.get(
+          "SELECT id FROM employee_ticket_proposals WHERE id=? AND employee_id=? AND state='pending' AND expires_at>?",
+          [row.proposalId, e.id, nowIso()],
+        );
+        if (!pending) {
+          db.update('employee_delivery', row.id, { nextAt: null });
+          return;
+        }
+        const sent = await client.call<{ message_id: number }>(
+          'sendMessage',
+          {
+            ...routing,
+            text: row.body,
+            link_preview_options: { is_disabled: true },
+            reply_markup: {
+              inline_keyboard: [
+                [
+                  { text: 'Approve and file', callback_data: 'ticket:approve:' + row.proposalId },
+                  { text: 'Decline', callback_data: 'ticket:decline:' + row.proposalId },
+                ],
+              ],
+            },
+          },
+          { signal: this.stopSignal.signal },
+        );
+        db.update('employee_ticket_proposals', row.proposalId, { telegramMessageId: sent.message_id });
+      } else if (row.attachmentId) {
         await this.upload(e, row, client, routing);
       } else {
         const options = { signal: this.stopSignal.signal };

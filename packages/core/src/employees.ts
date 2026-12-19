@@ -26,6 +26,10 @@ export function employeeView(ctx: WorkspaceContext, s: CoreServices, e: Employee
   return {
     ...e,
     ...operations(ctx, e),
+    proposals: ctx.db.all(
+      "SELECT id,employee_id,question,draft_json,created_at,expires_at FROM employee_ticket_proposals WHERE employee_id=? AND state='pending' AND expires_at>? ORDER BY id",
+      [e.id, nowIso()],
+    ),
     mcpServers: s.roles.get(e.roleId).mcpServers,
     employeeModel: agent.employeeModel ?? null,
     workerModelId: agent.workerModelId ?? null,
@@ -152,6 +156,7 @@ export function queueEmployeeReply(
   targets: string[],
   files: { id: string }[] = [],
   asDocuments = false,
+  proposalId?: string,
 ) {
   const e = ctx.db.get<Employee>('SELECT * FROM employees WHERE thread_id=? AND bot_id IS NOT NULL', [threadId]);
   if (!e || (!body && !files.length) || e.state !== 'active') return;
@@ -173,6 +178,7 @@ export function queueEmployeeReply(
       body: text,
       attachmentId,
       asDocument: asDocuments ? 1 : 0,
+      proposalId: proposalId ?? null,
       nextAt: nowIso(),
     });
   for (let i = 0; i < chars.length; i += 3800) enqueue(i, chars.slice(i, i + 3800).join(''), null);

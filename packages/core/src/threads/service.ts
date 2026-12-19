@@ -468,7 +468,12 @@ export function createThreadsService(ctx: WorkspaceContext, deps: () => CoreServ
           db.update('thread_messages', msg.id, { partsJson: attachmentParts });
           msg.parts = attachmentParts;
         }
-        queueEmployeeReply(ctx, t.id, msg.id, body, targetIds, attachmentParts, opts.asDocuments);
+        const proposal = opts.employeeProposal;
+        if (proposal) {
+          const {draft,...row} = proposal;
+          db.insert('employee_ticket_proposals', {...row,draftJson:draft});
+        }
+        queueEmployeeReply(ctx, t.id, msg.id, body, targetIds, attachmentParts, opts.asDocuments, proposal?.id);
         recordActivity(db, ws, actor, 'thread.outbound', 'thread_message', msg.id, { threadId: t.id, channel: kind }, t.ticketId);
         ctx.events.emit('thread.message', 'thread_message', msg.id, { ...msg, channelKind: kind, ticketId: t.ticketId });
         return msg;

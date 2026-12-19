@@ -54,11 +54,11 @@ describe('Employee inbox', () => {
 
 import { Hono } from 'hono';
 import { vi } from 'vitest';
-import { createCore, saveDuty, employee, employeeView } from '@weave-ai/core';
+import { proposeTicket, decideTicket, createCore, saveDuty, employee, employeeView } from '@weave-ai/core';
 import { FakeRuntime } from '@weave-ai/runtime-sdk';
 import { makeHarness } from '../../core/src/testing/context.js';
 import { employeeRoutes } from '../src/routes/employees.js';
-import { EmployeeLoop } from '../src/employeeLoop.js';
+import { EmployeeLoop, ticketAnswer } from '../src/employeeLoop.js';
 import type { AppEnv } from '../src/types.js';
 
 it('hires into a real workspace, stores no visible bot token, alerts only on health transitions and pauses', async () => {
@@ -278,7 +278,8 @@ it('separates operations from engineering, serializes assignments and deduplicat
     });
     const e = employee(ctx, ((await res.json()) as Employee).id);
     const names = toolListFor('session', ws, false, e.id).map((t) => t.name);
-    expect(names).toContain('weave_ticket_create');
+    expect(names).not.toContain('weave_ticket_create');
+    expect(names).toContain('weave_employee_propose_ticket');
     expect(names).not.toContain('weave_session_take_ticket');
     expect(names).not.toContain('weave_ticket_transition');
     expect((await post(e.id + '/implement', {})).status).toBe(404);
@@ -360,6 +361,127 @@ it('separates operations from engineering, serializes assignments and deduplicat
   } finally {
     await loop.stop();
     await services.jobs.stop();
+    h.cleanup();
+  }
+});
+
+it('accepts only explicit ticket decisions', () => {
+  for (const text of ['yes', 'Yes, please!', 'yeah sure go ahead and file a ticket', 'Go ahead and file it.'])
+    expect(ticketAnswer(text)).toBe(true);
+  for (const text of ['no', 'Decline', 'No thanks']) expect(ticketAnswer(text)).toBe(false);
+  for (const text of ['maybe', 'yes if you can', 'yes?', 'yes but not now', 'file something else', 'do not approve'])
+    expect(ticketAnswer(text)).toBeNull();
+});
+
+it('requires a one-use approval from the owner on the original Telegram proposal', async () => {
+  const h = makeHarness(),
+    { ctx, db } = h;
+  ctx.registries.runtimes.set('claude', new FakeRuntime());
+  const s = createCore(ctx),
+    loop = new EmployeeLoop(ctx, s);
+  const actor = { kind: 'human' as const, id: '42' };
+  const { agent, thread } = await s.workers.ensureSession(actor, h.projectId, h.roleId);
+  const profile = EmployeeProfile.parse({
+    name: 'Ops',
+    position: 'Monitor',
+    instructions: 'Observe',
+    owner: '42',
+    group: '-100',
+  });
+  db.insert('employees', {
+    id: agent.id,
+    roleId: h.roleId,
+    threadId: thread.id,
+    projectId: h.projectId,
+    profileJson: profile,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    botId: '123',
+  });
+  s.secrets.put(actor, { name: 'WEAVE_EMPLOYEE_TELEGRAM_' + agent.id }, '123:test');
+  const e = employee(ctx, agent.id);
+  const message = await s.threads.inbound(actor, thread.id, 'Report?');
+  db.insert('employee_inbound', { id: message.id, chat: '-100', topic: 7 });
+  const draft = {
+    title: 'Fix exports',
+    kind: 'task' as const,
+    priority: 'medium' as const,
+    description: 'Time zone is incorrect.',
+  };
+  const tickets = () => db.all('SELECT id FROM tickets WHERE title=?', [draft.title]);
+  const tick = async () => {
+    loop.tick();
+    await new Promise((r) => setImmediate(r));
+  };
+  let updates: unknown[] = [];
+  let last = 100;
+  const sent: any[] = [];
+  vi.stubGlobal('fetch', async (url: string, opts: RequestInit) => {
+    if (url.endsWith('getUpdates')) return Response.json({ ok: true, result: updates.splice(0) });
+    if (url.endsWith('sendMessage')) {
+      sent.push(JSON.parse(String(opts.body)));
+      return Response.json({ ok: true, result: { message_id: ++last } });
+    }
+    return Response.json({ ok: true, result: true });
+  });
+  try {
+    expect(() => s.tickets.create({ kind: 'agent', id: e.id }, { ...draft, projectId: e.projectId })).toThrow(/approval/);
+    const p = await proposeTicket(ctx, s, e, draft, [message.id]);
+    expect((await proposeTicket(ctx, s, e, draft, [message.id])).proposalId).toBe(p.proposalId);
+    expect(employeeView(ctx, s, e).proposals).toHaveLength(1);
+    await tick();
+    const chat = { type: 'supergroup', id: -100 },
+      bot = { id: 123, is_bot: true };
+    const choice = (owner: number, action: string, update: number) => ({
+      update_id: update,
+      callback_query: {
+        id: 'cb',
+        from: { id: owner },
+        message: { chat, from: bot, message_id: 101 },
+        data: 'ticket:' + action + ':' + p.proposalId,
+      },
+    });
+    expect(sent[0].reply_markup.inline_keyboard[0][0].callback_data).toBe('ticket:approve:' + p.proposalId);
+    expect(sent[0].text).toContain(draft.description);
+    expect(sent[0].message_thread_id).toBe(7);
+    const reply = (id: number, update: number) => ({
+      update_id: update,
+      message: {
+        chat,
+        from: { id: 42 },
+        text: 'yeah sure go ahead and file a ticket',
+        reply_to_message: { message_id: id, from: bot },
+      },
+    });
+    updates.push(choice(73, 'approve', 1), reply(999, 2));
+    await tick();
+    expect(tickets()).toHaveLength(0);
+    updates.push(choice(42, 'decline', 3), choice(42, 'approve', 4));
+    await tick();
+    expect(tickets()).toHaveLength(0);
+    expect(employeeView(ctx, s, e).proposals).toHaveLength(0);
+    const next = await proposeTicket(ctx, s, e, draft, [message.id]);
+    await tick();
+    updates.push(reply(last, 5), reply(last, 6));
+    await tick();
+    expect(tickets()).toHaveLength(1);
+    expect(() => decideTicket(ctx, s, actor, e.id, next.proposalId, true)).toThrow();
+    const viaButton = await proposeTicket(ctx, s, e, { ...draft, title: 'Different request' }, [message.id]);
+    await tick();
+    const yes = choice(42, 'approve', 7);
+    yes.callback_query.message.message_id = last;
+    yes.callback_query.data = 'ticket:approve:' + viaButton.proposalId;
+    updates.push(yes);
+    await tick();
+    expect(db.all("SELECT id FROM tickets WHERE title='Different request'")).toHaveLength(1);
+    const stale = await proposeTicket(ctx, s, e, draft, [message.id]);
+    db.update('employee_ticket_proposals', stale.proposalId, { expiresAt: '2020-01-01' });
+    expect(() => decideTicket(ctx, s, actor, e.id, stale.proposalId, true)).toThrow();
+    expect(tickets()).toHaveLength(1);
+  } finally {
+    await loop.stop();
+    await s.jobs.stop();
+    vi.unstubAllGlobals();
     h.cleanup();
   }
 });

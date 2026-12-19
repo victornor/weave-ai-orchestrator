@@ -4,8 +4,8 @@
  * nothing throws to the client.
  */
 import { employeeFilesInput, sendEmployeeFiles } from './employeeFiles.js';
-import { employee, saveDuty, employeeActivity, operations, employeeAsset, watchTicket } from '@weave-ai/core';
-import { DutySpec, type Employee } from '@weave-ai/shared';
+import { proposeTicket, employee, saveDuty, employeeActivity, operations, employeeAsset, watchTicket } from '@weave-ai/core';
+import { DutySpec } from '@weave-ai/shared';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { z, type ZodTypeAny } from 'zod';
@@ -929,10 +929,7 @@ export const TOOLS: ToolDef[] = [
           { blockId: selection.blockId, blockTitle: selection.blockTitle },
         );
       }
-      const e=ctx.claims.agentKind==='session'?ctx.ws.ctx.db.get<Employee>('SELECT * FROM employees WHERE id=?',[ctx.claims.agentId]):null;
-      if(e && (e.state!=='active'||e.profile.tickets==='observe'||(input.assigneeRoleId && e.profile.tickets==='file')||input.autoMerge)) throw new OcError('forbidden','Employee policy does not allow this ticket action');
       const created = svc(ctx).tickets.create(ctx.actor, { ...input, workerModelId: chooseWorkerModel(ctx, input.workerModelId), projectId: isConductor(ctx) ? (input.projectId ?? null) : ctx.claims.projectId });
-      if(e) employeeActivity(ctx.ws.ctx,e.id,(input.assigneeRoleId?'Delegated ':'Filed ')+created.identifier);
       if (selection && blockOverride) {
         recordActivity(ctx.ws.ctx.db, ctx.ws.id, ctx.actor, 'ticket.create_block_override', 'ticket', created.id, { blockId: selection.blockId, blockTitle: selection.blockTitle, reason: blockOverride }, created.id);
       }
@@ -946,6 +943,20 @@ export const TOOLS: ToolDef[] = [
       const t = svc(ctx).tickets.get(i.id);
       const workerModelId = i.roleId && !t.workerModelId && !t.workerId ? chooseWorkerModel(ctx, i.workerModelId) : i.workerModelId;
       return svc(ctx).tickets.assign(ctx.actor, i.id, i.roleId, workerModelId);
+    },
+  },
+  {
+    name:'weave_employee_propose_ticket', scope:'session',
+    input:z.object({
+      title:z.string().trim().min(1).max(200),description:z.string().trim().min(1).max(3000),
+      kind:z.enum(TICKET_KINDS).default('task'),priority:z.enum(TICKET_PRIORITIES).default('medium'),
+      workerModelId:z.string().nullish(), assigneeRoleId:z.string().min(1).nullish(),
+    }).strict(),
+    description:'Ask the owner for approval of one exact ticket. Explain why and what should change in description. Weave sends the approval question. No ticket is filed until the human approves. Do not retry or interpret conversation as authorization.',
+    handler:(ctx,input)=>{
+      const e=employee(ctx.ws.ctx,requireOwnSession(ctx));
+      const draft={...input,workerModelId:chooseWorkerModel(ctx,input.workerModelId)};
+      return proposeTicket(ctx.ws.ctx,svc(ctx),e,draft,defaultReplyToMessageIds(ctx));
     },
   },
   {
@@ -1001,7 +1012,13 @@ export const TOOLS: ToolDef[] = [
         c.db.update('employee_queue',r.id,{status:r.status,evidence:r.evidence,updatedAt:new Date().toISOString()});
         employeeActivity(c,e.id,'Assignment '+r.status+' · '+r.evidence.slice(0,120));
       }
-      return operations(c,e)
+      return {
+        ...operations(c,e),
+        ticketProposals:c.db.all(`SELECT p.id, json_extract(p.draft_json,'$.title') AS title, t.identifier,
+          CASE WHEN p.state='pending' AND p.expires_at<=? THEN 'expired' ELSE p.state END AS state
+          FROM employee_ticket_proposals p LEFT JOIN tickets t ON t.id=p.ticket_id
+          WHERE p.employee_id=? ORDER BY p.id DESC LIMIT 20`,[new Date().toISOString(),e.id]),
+      }
     }
   },
   {
@@ -1604,7 +1621,7 @@ export function jsonSchemaFor(def: ToolDef): Record<string, unknown> {
 }
 export interface ToolListEntry { name: string; description: string; inputSchema: Record<string, unknown> }
 /** The full tool list an MCP `tools/list` (or the CLI's `GET /tools`) should show: core tools plus this workspace's own plugin tools, scope-filtered (VS-334). */
-const implementationTools = new Set(['weave_session_take_ticket','weave_ticket_transition','weave_ticket_checkout','weave_ticket_release','weave_ticket_work_product','weave_ticket_merge_done','weave_ticket_open_pull_request','weave_worktree_status']);
+const implementationTools = new Set(['weave_ticket_create','weave_session_take_ticket','weave_ticket_transition','weave_ticket_checkout','weave_ticket_release','weave_ticket_work_product','weave_ticket_merge_done','weave_ticket_open_pull_request','weave_worktree_status']);
 function employeeBlocked(name:string, kind:AgentKind, ws:WorkspaceRuntime, agentId?:string){
   return kind==='session' && agentId && implementationTools.has(name) && ws.ctx.db.get('SELECT id FROM employees WHERE id=?',[agentId]);
 }
@@ -1621,7 +1638,7 @@ export function toolListFor(kind: AgentKind, ws: WorkspaceRuntime, firstTurn = f
 /** Dispatch one tool call. Never throws: every failure comes back as `{ ok: false, error }`. */
 export async function runTool(name: string, ctx: ToolCtx, rawInput: unknown): Promise<ToolResult<unknown>> {
   try {
-    if(employeeBlocked(name,ctx.claims.agentKind,ctx.ws,ctx.claims.agentId)) throw new OcError('forbidden','Employees monitor deployments. Engineering roles implement tickets.');
+    if(employeeBlocked(name,ctx.claims.agentKind,ctx.ws,ctx.claims.agentId)) throw new OcError('forbidden',name==='weave_ticket_create'?'Use weave_employee_propose_ticket to request human approval.':'Employees monitor deployments. Engineering roles implement tickets.');
     const def = BY_NAME.get(name);
     if (def) {
       if (!toolNamesFor(ctx.claims.agentKind, undefined, ctx.claims.firstTurn).includes(name)) {

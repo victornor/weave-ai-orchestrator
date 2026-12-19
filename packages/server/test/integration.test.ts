@@ -278,7 +278,7 @@ describe('real core services over HTTP', () => {
       return (await res.json()).result;
     };
     const names = (await rpc('tools/list', {})).tools.map((t: {name: string}) => t.name);
-    expect(names.filter((n: string) => n.startsWith('weave_employee_'))).toHaveLength(7);
+    expect(names.filter((n: string) => n.startsWith('weave_employee_'))).toHaveLength(8);
     expect(names).not.toContain('weave_session_take_ticket');
     const call = (name: string, args: unknown) => rpc('tools/call', { name, arguments: args });
     const duty = await call('weave_employee_duties', { spec: { instruction: 'Report', cadence: 'daily' } });
@@ -289,6 +289,18 @@ describe('real core services over HTTP', () => {
     expect((await call('weave_session_take_ticket', {title:'Forbidden',kind:'task'})).isError).toBe(true);
     const rest = await app.request(base + '/agent/tools', { headers });
     expect((await rest.json()).map((t: {name:string}) => t.name)).toEqual(names);
+    const draft = {title:'A proposed change',description:'Record the missing field for future exports.'};
+    expect(names).not.toContain('weave_ticket_create');
+    expect((await call('weave_ticket_create',{...draft,kind:'task'})).isError).toBe(true);
+    const proposed=(await call('weave_employee_propose_ticket',draft)).structuredContent.data;
+    expect(proposed.status).toBe('awaiting_approval');
+    const decisionPath=base+'/employees/'+e.id+'/proposals/'+proposed.proposalId;
+    const postDecision = (headers:Record<string,string>)=>app.request(decisionPath,{method:'POST',headers,body:JSON.stringify({decision:'approve',title:'Swapped'})});
+    expect((await postDecision(headers)).status).toBe(403);
+    expect(harness.db.all('SELECT id FROM tickets WHERE title=?',[draft.title])).toHaveLength(0);
+    expect((await postDecision(H)).status).toBe(200);
+    expect((await postDecision(H)).status).toBe(409);
+    expect(harness.db.all('SELECT id FROM tickets WHERE title=?',[draft.title])).toHaveLength(1);
     // A real employee turn, including an originating Telegram topic.
     const { db } = harness;
     const services = deps.workspaces.get(harness.workspaceId)!.services;

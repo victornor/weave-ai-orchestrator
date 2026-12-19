@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { newId, nowIso } from '@weave-ai/db';
 import {
   effectiveMcpServers,
+  decideTicket,
   assertKnownTimezone,
   employee,
   employeeView,
@@ -148,6 +149,17 @@ export function employeeRoutes() {
     else if (disconnect) s.secrets.clear(actor, botSecret(id));
     if (old && (old.botId !== botId || old.profile.owner !== profile.owner || old.profile.group !== profile.group))
       db.run('DELETE FROM employee_delivery WHERE employee_id=? AND sent_at IS NULL', [id]);
+    if (
+      old &&
+      (old.botId !== botId ||
+        old.profile.owner !== profile.owner ||
+        old.profile.group !== profile.group ||
+        old.profile.tickets !== profile.tickets)
+    )
+      db.run(
+        "UPDATE employee_ticket_proposals SET state='cancelled', decided_at=? WHERE employee_id=? AND state='pending'",
+        [nowIso(), id],
+      );
     db.update('employees', id, {
       profileJson: profile,
       updatedAt: nowIso(),
@@ -211,6 +223,13 @@ export function employeeRoutes() {
     } else throw new OcError('validation', 'Unknown action');
     employeeActivity(ctx, e.id, action === 'remove' ? 'Removed responsibility' : 'Requested a check', { id });
     return c.json({ ok: true });
+  });
+  app.post('/:id/proposals/:proposal', async (c) => {
+    const { ctx, services } = c.get('ws');
+    const { decision } = await body(c, z.object({ decision: z.enum(['approve', 'decline']) }));
+    return c.json(
+      decideTicket(ctx, services, c.get('actor'), c.req.param('id'), c.req.param('proposal'), decision === 'approve'),
+    );
   });
   app.post('/:id/watch', async (c) => {
     const { ctx } = c.get('ws'),

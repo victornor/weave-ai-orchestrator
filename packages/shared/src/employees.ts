@@ -96,6 +96,22 @@ export interface EmployeeAsset {
   updatedAt: string;
   content: string;
 }
+export interface EmployeeTicketDraft {
+  title: string;
+  description: string;
+  priority: import('./enums.js').TicketPriority;
+  kind: import('./enums.js').TicketKind;
+  assigneeRoleId?: string | null;
+  workerModelId?: string | null;
+}
+export interface EmployeeTicketProposal {
+  id: string;
+  employeeId: string;
+  question: string;
+  draft: EmployeeTicketDraft;
+  createdAt: string;
+  expiresAt: string;
+}
 export interface EmployeeView extends Employee {
   employeeModel?: import('./config.js').ModelSetting | null;
   mcpServers: string[];
@@ -107,6 +123,7 @@ export interface EmployeeView extends Employee {
   incidents: EmployeeIncident[];
   queue: EmployeeAssignment[];
   pending: number;
+  proposals: EmployeeTicketProposal[];
   watches: string[];
   events: { id: string; createdAt: string; summary: string }[];
   tickets: { id: string; identifier: string; title: string; status: string }[];

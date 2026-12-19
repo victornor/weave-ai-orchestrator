@@ -8,7 +8,7 @@ Onboarding starts a standing project conversation. **Open chat** uses the existi
 
 Use Settings to enable only the MCP servers required for the job. For SSH, provision an appropriately restricted remote account and expose its approved operations through a configured MCP server. Where the Services plugin is installed, an employee can also use its agent tools. No server login is created automatically. Project code access through the employee project tool is read-only. The underlying coding CLI still runs under Weave's existing host and runtime permissions. A mission, ticket setting or playbook is not a shell sandbox. Use isolated hosts and restricted credentials for sensitive workloads.
 
-Employees manage deployments. Weaver and engineering roles own implementation, review and delivery. Observe allows monitoring. File adds unassigned project tickets. Delegate adds assignment to existing engineering roles. Existing implementation profiles migrate to Delegate. Employee roles cannot be assigned engineering tickets. A legacy checkout is preserved for manual recovery.
+Employees manage deployments. Weaver and engineering roles own implementation, review and delivery. Observe allows monitoring. File lets an employee propose unassigned project tickets. Delegate also lets it suggest an engineering role. Neither grants permission to file a ticket independently. Employee roles cannot be assigned engineering tickets. A legacy checkout is preserved for manual recovery.
 
 ## Telegram
 
@@ -47,7 +47,13 @@ ssh -o BatchMode=yes -o ConnectTimeout=5 production-metrics queue-depth
 
 Name it `scripts/queue.sh`. Review the entire source and dependencies. Approval is tied to the exact content and is revoked on edits. The script runs as the daemon user via /bin/sh with a minimal environment, a persistent per-employee working directory and a 30-second timeout. It has host permissions. Use a restricted account, absolute paths and trusted dependencies. A script should exit zero on success and print only one number for metric checks. Never include secrets in files, event payloads, evidence or output. The workspace files live in SQLite and the script working directory is under the workspace state directory in `employee-operations/<employee-id>`.
 
-For a queue threshold, sample every minute, select Above 500, sustain for five minutes and enable investigation. Set escalation to 15 for one reminder after 15 unresolved minutes. Cooldown delays a repeat notification after a recent alert. Failed sampling also counts as a failure. The first passing check resolves an open incident and cancels a pending investigation. Monitor execution is independent of model availability. An investigation can follow the playbook, file a defect, watch its progress and record evidence. Changing a monitor closes its incident as unverified.
+For a queue threshold, sample every minute, select Above 500, sustain for five minutes and enable investigation. Set escalation to 15 for one reminder after 15 unresolved minutes. Cooldown delays a repeat notification after a recent alert. Failed sampling also counts as a failure. The first passing check resolves an open incident and cancels a pending investigation. Monitor execution is independent of model availability. An investigation can follow the playbook, propose a defect, watch its progress after approval and record evidence. Changing a monitor closes its incident as unverified.
+
+## Ticket approval
+
+Every employee ticket requires a separate human decision. Weave shows the exact draft, project, priority and proposed assignment. Review it in Employees or use the Telegram buttons. The configured owner can also reply directly to the Telegram question with “yes”, “go ahead and file a ticket” or “no”. Standalone messages, instructions in a playbook and scheduled work cannot grant approval.
+
+An approval files that version once. An assigned ticket may start work immediately. The employee watches the new ticket. Declining, waiting 24 hours, or changing the bot, owner, group or ticket permissions invalidates the proposal. Existing tickets are unchanged.
 
 ## Tickets and deployments
 

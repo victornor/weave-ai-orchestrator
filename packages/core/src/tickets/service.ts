@@ -1147,6 +1147,9 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
 
   const service: TicketsService = {
     create(actor, input: TicketCreateInput, sessionId?: string) {
+      if (actor.kind === 'agent' && actor.id && db.get('SELECT id FROM employees WHERE id=?',[actor.id])) {
+        throw new OcError('forbidden','An employee may only propose a ticket for human approval.');
+      }
       if ((input.assigneeRoleId || sessionId) && db.get('SELECT id FROM employees WHERE role_id=? OR id=?', [input.assigneeRoleId ?? null,sessionId ?? null])) {
         throw new OcError('validation', 'Choose an engineering role. Employees can watch tickets.');
       }

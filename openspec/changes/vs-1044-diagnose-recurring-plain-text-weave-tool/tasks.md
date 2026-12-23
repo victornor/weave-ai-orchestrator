@@ -11,5 +11,5 @@
 
 ## 3. Verify and report
 
-- [ ] 3.1 Document how to interpret diagnostics and check for existing delivery, then report evidence and limits for both incidents on the ticket.
+- [x] 3.1 Document how to interpret diagnostics and check for existing delivery, then report evidence and limits for both incidents on the ticket.
 - [ ] 3.2 Run lint and capped sequential full suites, recording both suite blocks and any limitations.

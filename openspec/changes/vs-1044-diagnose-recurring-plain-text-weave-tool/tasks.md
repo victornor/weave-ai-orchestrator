@@ -1,7 +1,7 @@
 ## 1. Trace observed outcomes
 
-- [ ] 1.1 Review available sanitized incident evidence and capture isolated SDK responses for invalid reads, invalid sends, failed encoding and protocol rejection. Record observed distinctions and remaining unknowns on VS-1044.
-- [ ] 1.2 Add HTTP regression tests checking matching text and structured error values, isError, retryability and zero deliveries on validation failures.
+- [x] 1.1 Review available sanitized incident evidence and capture isolated SDK responses for invalid reads, invalid sends, failed encoding and protocol rejection. Record observed distinctions and remaining unknowns on VS-1044.
+- [x] 1.2 Add HTTP regression tests checking matching text and structured error values, isError, retryability and zero deliveries on validation failures.
 
 ## 2. Protect the MCP boundary
 

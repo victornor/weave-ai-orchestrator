@@ -270,7 +270,12 @@ export async function attemptArchiveThenMerge(opts: ArchiveThenMergeOpts): Promi
   const scratch = await scratchLandWorktree(clonePath, branch, scratchTarget);
   try {
     const authority = opts.authority;
-    const head = async () => (await git(['rev-parse', '--verify', 'HEAD'], scratch.path)).stdout.trim();
+    const head = async (): Promise<string> => {
+      const result = await git(['rev-parse', '--verify', 'HEAD'], scratch.path, 15_000);
+      const sha = result.stdout.trim();
+      if (!result.ok || !/^[0-9a-f]{40}$/.test(sha)) throw new MergeDrift('Cannot verify scratch HEAD');
+      return sha;
+    };
     if (authority && await head() !== authority.sha) throw new MergeDrift('Fetched source differs from approval');
     let changed = false;
     let archivedAs: string | null = null;
@@ -335,13 +340,16 @@ export async function attemptArchiveThenMerge(opts: ArchiveThenMergeOpts): Promi
     }
     // VS-466: the exact head this landing produces — the scratch worktree's HEAD after any push, and
     // the remote branch tip (fetched above) when nothing needed pushing.
-    const expectedHead = (await git(['rev-parse', 'HEAD'], scratch.path, 15_000)).stdout.trim() || null;
-    if (changed && authority) authority.advance(expectedHead ?? '');
+    const expectedHead = await head();
+    if (authority) {
+      if (changed) authority.advance(expectedHead);
+      else if (expectedHead !== authority.sha) throw new MergeDrift('Scratch HEAD changed without a preparation push');
+    }
     const state = await forge.prState(clonePath, prUrl);
     authority?.verify(state);
     // A rollup the forge reports for any head other than the one this landing produces is evidence
     // about a different commit, so it can never be a pass for this one: wait and re-read.
-    if (expectedHead && state.headSha && state.headSha !== expectedHead) return { kind: 'checks_pending' };
+    if (state.headSha && state.headSha !== expectedHead) return { kind: 'checks_pending' };
     if (state.ciState === 'pending') return { kind: 'checks_pending' };
     const noCiKeyForHead = noCiKey(prUrl, expectedHead);
     if (requiresCi && state.ciState === 'none') {
@@ -407,7 +415,7 @@ export async function attemptArchiveThenMerge(opts: ArchiveThenMergeOpts): Promi
       if (requiresCi && state.ciState === 'success' && final.ciState !== 'success') return { kind: 'checks_pending' };
     }
     const result = authority
-      ? await forge.mergePr(clonePath, prUrl, method, expectedHead ?? undefined)
+      ? await forge.mergePr(clonePath, prUrl, method, expectedHead)
       : await forge.mergePr(clonePath, prUrl, method);
     return { kind: 'merged', mergeCommit: result.mergeCommit, archivedAs };
   } finally {

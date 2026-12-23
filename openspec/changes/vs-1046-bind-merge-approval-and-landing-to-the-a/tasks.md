@@ -14,4 +14,4 @@
 - [x] 3.1 Guard preparation and track trusted archive and CI trigger commits across waits and restarts. Test unrelated pushes.
 - [x] 3.2 Recheck before pinned merge and verify merged evidence before completion. Test retargeting during checks, already-merged discrepancies and failure without cleanup.
 - [x] 3.3 Exercise the null-branch task incident, edge to main merge-commit policy, ordinary edge delivery and unchanged local delivery using isolated fixtures.
-- [ ] 3.4 Run strict OpenSpec validation, lint, type checks and sequential capped core and UI suites. Record results separately.
+- [x] 3.4 Run strict OpenSpec validation, lint, type checks and sequential capped core and UI suites. Record results separately.

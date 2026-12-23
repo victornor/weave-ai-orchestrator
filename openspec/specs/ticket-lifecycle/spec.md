@@ -2,6 +2,7 @@
 
 ## Purpose
 A human can change their mind between approving a plan and the work starting. Today the worker who is told to change the plan cannot republish it: `approved` has no way back to `proposing`/`proposed`, and the turn-end republish (VS-364) only runs while the ticket is `proposed`. The approval on file then points at a plan revision the code no longer matches, and the only trace of the divergence is prose in a PR description. On 2026-10-29 (VS-905) the worker had to stop and wait for the weaver to rule the old approval sufficient, which left nothing on the card.
+
 ## Requirements
 
 ### Requirement: A plan revised after approval is re-approved
@@ -36,3 +37,22 @@ The `approved → proposed` move SHALL be performed only by the daemon's republi
 #### Scenario: Worker requests proposed from approved
 - **WHEN** a worker calls transition to `proposed` or `proposing` on an `approved` ticket
 - **THEN** the request is refused with `invalid_disposition`
+
+### Requirement: Transition blocker references resolve within the workspace
+
+A ticket transition SHALL accept internal ticket IDs and human-readable ticket identifiers in its blocker list, including mixed lists. It SHALL resolve references within the target ticket's workspace and use the canonical IDs for cycle validation and dependency storage.
+
+#### Scenario: Mixed valid blocker references
+
+- **WHEN** a caller transitions a ticket with an internal ID and an identifier that resolve to distinct tickets in its workspace
+- **THEN** the transition succeeds if its other guards pass and persists both dependencies by internal ID
+
+#### Scenario: Mixed valid and invalid blocker references
+
+- **WHEN** a transition's blocker list includes a valid reference and a reference that is unknown or belongs to another workspace
+- **THEN** the transition rejects the request with an actionable error naming the invalid reference and preserves the ticket status and existing dependencies
+
+#### Scenario: A blocker identifier introduces a cycle
+
+- **WHEN** resolving a blocker identifier would create a dependency cycle
+- **THEN** the transition rejects the request and preserves the ticket status and existing dependencies

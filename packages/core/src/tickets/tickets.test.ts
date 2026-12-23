@@ -515,6 +515,49 @@ describe('tickets', () => {
       expect(wake.calls.some((c) => c.input.source === 'ticket_blocked')).toBe(false);
     });
 
+    it('stores canonical blocker IDs for mixed references and aliases', async () => {
+      const t = make();
+      const first = make({ title: 'First blocker' });
+      const second = make({ title: 'Second blocker' });
+      await tickets.transition(AGENT, t.id, {
+        to: 'blocked',
+        blockedBy: [first.identifier.toLowerCase(), second.id, first.id],
+      });
+      expect(tickets.get(t.id).status).toBe('blocked');
+      expect(tickets.blockers(t.id).map((b) => b.id).sort()).toEqual([first.id, second.id].sort());
+    });
+
+    it('preserves status and blockers when any supplied reference is invalid', async () => {
+      const existing = make({ title: 'Existing blocker' });
+      const t = make({ blockedBy: [existing.id] });
+      const valid = make({ title: 'Valid blocker' });
+      const foreign = make({ title: 'Foreign blocker' });
+      const foreignWorkspace = newId();
+      const now = nowIso();
+      h.db.insert('workspaces', {
+        id: foreignWorkspace, slug: 'foreign', name: 'Foreign', ticketPrefix: 'EXT',
+        ticketCounter: 1, status: 'active', rootPath: '/foreign', settingsJson: {}, createdAt: now, updatedAt: now,
+      });
+      h.db.run('UPDATE tickets SET workspace_id = ?, identifier = ?, project_id = NULL WHERE id = ?', [foreignWorkspace, 'EXT-1', foreign.id]);
+      for (const reference of ['UNKNOWN-1', 'EXT-1', foreign.id]) {
+        await expect(tickets.transition(AGENT, t.id, {
+          to: 'blocked', blockedBy: [valid.identifier, reference],
+        })).rejects.toMatchObject({ code: 'not_found', message: expect.stringContaining(reference) });
+        expect(tickets.get(t.id).status).toBe(t.status);
+        expect(tickets.blockers(t.id).map((b) => b.id)).toEqual([existing.id]);
+      }
+    });
+
+    it('rejects a dependency cycle introduced by a blocker identifier', async () => {
+      const t = make();
+      const dependent = make({ blockedBy: [t.id] });
+      await expect(tickets.transition(AGENT, t.id, {
+        to: 'blocked', blockedBy: [dependent.identifier],
+      })).rejects.toThrow(/cycle/i);
+      expect(tickets.get(t.id).status).toBe(t.status);
+      expect(tickets.blockers(t.id)).toEqual([]);
+    });
+
     it('rejects blocked without a routable action path', async () => {
       const t = make();
       await expect(tickets.transition(AGENT, t.id, { to: 'blocked', note: 'stuck' })).rejects.toMatchObject({ code: 'missing_action_path' });

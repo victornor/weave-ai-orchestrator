@@ -866,7 +866,14 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
     }
     const t = get(id);
     const to = input.to;
-    checkTransition(t.kind, t.status, to, facts(t, input));
+    const blockerIds = input.blockedBy && [...new Set(input.blockedBy.map((reference) => {
+      const blocker = find(reference);
+      if (!blocker) {
+        throw new OcError('not_found', `blocker ${JSON.stringify(reference)} not found in this workspace. Supply a ticket identifier or internal ID from this workspace.`);
+      }
+      return blocker.id;
+    }))];
+    checkTransition(t.kind, t.status, to, facts(t, { ...input, blockedBy: blockerIds }));
 
     // Async gates run before the write transaction opens.
     // VS-215 / VS-216: a task or operational ticket finishes at `done` only when nothing it
@@ -907,13 +914,6 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
 
     const now = nowIso();
     const patch: Record<string, unknown> = { status: to };
-    if (input.blockedBy) {
-      assertNoCycle(t.id, input.blockedBy);
-      tx(db, () => {
-        db.run('DELETE FROM ticket_relations WHERE ticket_id = ? AND kind = ?', [t.id, 'blocks']);
-        for (const b of input.blockedBy!) db.insert('ticket_relations', { ticketId: t.id, relatedTicketId: b, kind: 'blocks' });
-      });
-    }
     if (to === 'blocked') {
       patch.blockedTransitionAt = now;
       // The status this ticket is about to lose, recorded so resuming or unblocking it later can
@@ -931,6 +931,13 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
     if (to === 'cancelled') patch.cancelledAt = now;
 
     const next = tx(db, () => {
+      if (blockerIds) {
+        assertNoCycle(t.id, blockerIds);
+        db.run('DELETE FROM ticket_relations WHERE ticket_id = ? AND kind = ?', [t.id, 'blocks']);
+        for (const blockerId of blockerIds) {
+          db.insert('ticket_relations', { ticketId: t.id, relatedTicketId: blockerId, kind: 'blocks' });
+        }
+      }
       const updated = touch(t.id, patch);
       if (planBody !== null) putDocument(actor, t.id, 'plan', planBody, { system: true });
       if (input.note) systemComment(t.id, input.note, actor);

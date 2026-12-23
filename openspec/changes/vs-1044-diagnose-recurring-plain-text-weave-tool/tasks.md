@@ -5,9 +5,9 @@
 
 ## 2. Protect the MCP boundary
 
-- [ ] 2.1 Contain result encoding exceptions and verify a fake post-dispatch serialization failure produces a safe non-retryable envelope with one invocation and unchanged success behavior.
-- [ ] 2.2 Add request-scoped stage diagnostics and test handled, encoding, SDK rejection, transport throw and abort paths with sensitive sentinel values excluded from logs.
-- [ ] 2.3 Simulate lost responses after fake send dispatch and verify exactly one outbound effect, no automatic retry and no inferred delivery status.
+- [x] 2.1 Contain result encoding exceptions and verify a fake post-dispatch serialization failure produces a safe non-retryable envelope with one invocation and unchanged success behavior.
+- [x] 2.2 Add request-scoped stage diagnostics and test handled, encoding, SDK rejection, transport throw and abort paths with sensitive sentinel values excluded from logs.
+- [x] 2.3 Simulate lost responses after fake send dispatch and verify exactly one outbound effect, no automatic retry and no inferred delivery status.
 
 ## 3. Verify and report
 

@@ -95,7 +95,7 @@ function toFile(f: { path?: string; additions?: number; deletions?: number }): F
   return { path: f.path ?? '', additions: f.additions ?? 0, deletions: f.deletions ?? 0 };
 }
 
-/** `gh` state is `OPEN` | `MERGED` | `CLOSED`; anything unrecognised is treated as open, as `prState` does. */
+/** `gh` state is `OPEN` | `MERGED` | `CLOSED`; list entries with unknown state are treated as open. */
 function prStateOf(raw: string | undefined): 'open' | 'merged' | 'closed' {
   const s = (raw ?? 'OPEN').toUpperCase();
   return s === 'MERGED' ? 'merged' : s === 'CLOSED' ? 'closed' : 'open';
@@ -268,7 +268,10 @@ export class GhForge implements ForgeAdapter {
     if (!r.ok) throw new OcError('internal', `gh pr view failed: ${r.stderr.trim().slice(0, 300)}`, { url });
     let doc: GhPrView;
     try { doc = JSON.parse(r.stdout) as GhPrView; } catch { throw new OcError('internal', 'gh pr view returned invalid JSON', { url }); }
-    const raw = (doc.state ?? 'OPEN').toUpperCase();
+    const raw = doc.state?.toUpperCase();
+    if (raw !== 'OPEN' && raw !== 'CLOSED' && raw !== 'MERGED') {
+      throw new OcError('merge_unverified', 'gh pr view returned no recognized PR state', { url });
+    }
     const state = raw === 'MERGED' ? 'merged' : raw === 'CLOSED' ? 'closed' : 'open';
     return {
       url: doc.url, baseRefName: doc.baseRefName, headRefName: doc.headRefName, isCrossRepository: doc.isCrossRepository,

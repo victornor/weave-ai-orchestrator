@@ -104,7 +104,7 @@ describe('branch cleanup after merge (VS-770)', () => {
     return {
       id: 'github',
       detect: async () => true,
-      prState: vi.fn(async () => ({ state: 'merged' as const, mergeCommit, headSha, ciState: 'none' as const })),
+      prState: vi.fn(async () => ({ state: 'merged' as const, url: 'https://example.com/acme/api/pull/42', headRefName: BRANCH, baseRefName: 'main', isCrossRepository: false, mergeCommit, headSha, ciState: 'none' as const })),
       mergePr: vi.fn(async () => ({ mergeCommit })),
       deleteBranch: vi.fn(async () => undefined),
       pullRequestForBranch: vi.fn(async () => null),
@@ -112,14 +112,15 @@ describe('branch cleanup after merge (VS-770)', () => {
     };
   }
 
-  async function fileMergingTicket(branch = BRANCH, prUrl = 'https://example.com/pr/42'): Promise<string> {
+  async function fileMergingTicket(branch = BRANCH, prUrl = 'https://example.com/acme/api/pull/42'): Promise<string> {
     const t = tickets.create(HUMAN, { kind: 'task', title: 'Add dark mode', projectId: h.projectId, assigneeRoleId: h.roleId });
     tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: prUrl });
     h.db.insert('worktrees', {
       id: newId(), projectId: h.projectId, ticketId: t.id, agentId: null, provider: 'git',
       path: clone, branch, status: 'active', createdAt: nowIso(),
     });
-    h.db.update('tickets', t.id, { status: 'merging' });
+    const binding = { url: prUrl, branch: branch, sha: await head(clone, branch), base: 'main', method: 'squash' };
+    h.db.update('tickets', t.id, { status: 'merging', deliveryJson: { ...tickets.get(t.id).delivery, mergeGrant: { id: newId(), binding } } });
     return t.id;
   }
 
@@ -152,11 +153,11 @@ describe('branch cleanup after merge (VS-770)', () => {
 
   it('keeps a branch that has a commit pushed after the merge', async () => {
     const { mergeCommit, branchHead } = await pushAndSquash();
+    const ticketId = await fileMergingTicket();
     await git(['checkout', BRANCH], clone);
     await commit(clone, 'b.ts', 'export const b = 2;\n', 'feat: pushed after merge');
     await git(['push', 'origin', BRANCH], clone);
     await git(['checkout', 'main'], clone);
-    const ticketId = await fileMergingTicket();
     const forge = mergedForge(branchHead, mergeCommit);
     h.ctx.registries.forges.set('github', forge);
 
@@ -175,8 +176,7 @@ describe('branch cleanup after merge (VS-770)', () => {
     await git(['push', 'origin', 'main'], clone);
     const mergeCommit = await head(clone);
     const ticketId = await fileMergingTicket();
-    // The forge cannot vouch for the head (no headSha), the ancestry rule alone accepts it.
-    const forge = mergedForge('', mergeCommit, { prState: vi.fn(async () => ({ state: 'merged' as const, mergeCommit, ciState: 'none' as const })) });
+    const forge = mergedForge(await head(clone, BRANCH), mergeCommit);
     h.ctx.registries.forges.set('github', forge);
 
     await tickets.mergeDone(AGENT, ticketId, {});
@@ -208,7 +208,7 @@ describe('branch cleanup after merge (VS-770)', () => {
     const { mergeCommit } = await pushAndSquash();
     const mainSha = await head(clone, 'origin/main');
     const ticketId = await fileMergingTicket('main');
-    const forge = mergedForge(mainSha, mergeCommit);
+    const forge = mergedForge(mainSha, mergeCommit, { prState: async () => ({ state: 'merged', headSha: mainSha, mergeCommit, url: 'https://example.com/acme/api/pull/42', baseRefName: 'main', headRefName: 'main', isCrossRepository: false }) });
     h.ctx.registries.forges.set('github', forge);
 
     await tickets.mergeDone(AGENT, ticketId, {});
@@ -219,7 +219,7 @@ describe('branch cleanup after merge (VS-770)', () => {
   it('keeps a branch that is the head of another open pull request', async () => {
     const { mergeCommit, branchHead } = await pushAndSquash();
     const ticketId = await fileMergingTicket();
-    const forge = mergedForge(branchHead, mergeCommit, { pullRequestForBranch: vi.fn(async () => ({ url: 'https://example.com/pr/99', number: 99 })) });
+    const forge = mergedForge(branchHead, mergeCommit, { pullRequestForBranch: vi.fn(async () => ({ url: 'https://example.com/acme/api/pull/99', number: 99 })) });
     h.ctx.registries.forges.set('github', forge);
 
     await tickets.mergeDone(AGENT, ticketId, {});
@@ -274,7 +274,7 @@ describe('branch cleanup after merge (VS-770)', () => {
       await commit(clone, 'd.ts', 'export const d = 4;\n', 'feat: after merge');
       await git(['push', 'origin', other], clone);
       await git(['checkout', 'main'], clone);
-      const t2 = await fileMergingTicket(other, 'https://example.com/pr/43');
+      const t2 = await fileMergingTicket(other, 'https://example.com/acme/api/pull/43');
       h.db.update('tickets', t2, { status: 'cancelled' });
       (forge.prState as ReturnType<typeof vi.fn>).mockResolvedValue({ state: 'merged', mergeCommit, headSha: stale, ciState: 'none' });
       (forge.deleteBranch as ReturnType<typeof vi.fn>).mockClear();

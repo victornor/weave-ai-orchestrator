@@ -97,28 +97,25 @@ describe('mergeDone lands an open PR itself (VS-327)', () => {
     return { mergeCommit: await head(clone) };
   }
 
-  function openPrForge(over: Partial<ForgeAdapter> = {}): ForgeAdapter {
+  function openPrForge(over: Partial<ForgeAdapter> = {}, branch = BRANCH): ForgeAdapter {
+    let merged: string | undefined;
     return {
-      id: 'github',
-      detect: async () => true,
-      prState: vi.fn(async () => ({ state: 'open' as const, ciState: 'none' as const })),
-      mergePr: vi.fn(async () => {
-        const { mergeCommit } = await realSquashMerge();
-        return { mergeCommit };
-      }),
+      id: 'github', detect: async () => true,
       ...over,
+      prState: vi.fn(async (cwd: string, url: string) => ({
+        url, baseRefName: 'main', headRefName: branch, isCrossRepository: false,
+        headSha: await head(origin, branch), state: merged ? 'merged' as const : 'open' as const,
+        mergeCommit: merged, ciState: 'none' as const, ...await over.prState?.(cwd, url),
+        ...(merged ? { state: 'merged' as const } : {}),
+      })),
+      mergePr: vi.fn(async () => {
+        merged = (await realSquashMerge(branch)).mergeCommit;
+        return { mergeCommit: merged };
+      }),
     };
   }
 
-  /** Like `openPrForge`, but its `mergePr` squashes a specific branch — for a multi-ticket test. */
-  function forgeFor(branch: string): ForgeAdapter {
-    return openPrForge({
-      mergePr: vi.fn(async () => {
-        const { mergeCommit } = await realSquashMerge(branch);
-        return { mergeCommit };
-      }),
-    });
-  }
+  function forgeFor(branch: string): ForgeAdapter { return openPrForge({}, branch); }
 
   async function fileMergingTicket(
     kind: 'change' | 'task' = 'change',
@@ -127,12 +124,13 @@ describe('mergeDone lands an open PR itself (VS-327)', () => {
   ): Promise<string> {
     const t = tickets.create(HUMAN, { kind, title: 'Add dark mode', projectId: h.projectId, assigneeRoleId: h.roleId });
     if (openspecChangeName !== undefined) h.db.update('tickets', t.id, { openspecChangeName });
-    tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: opts.prUrl ?? 'https://example.com/pr/42' });
+    tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: opts.prUrl ?? 'https://example.com/acme/api/pull/42' });
     h.db.insert('worktrees', {
       id: newId(), projectId: h.projectId, ticketId: t.id, agentId: null, provider: 'git',
       path: clone, branch: opts.branch ?? BRANCH, status: 'active', createdAt: nowIso(),
     });
-    h.db.update('tickets', t.id, { status: 'merging' });
+    const binding = { url: opts.prUrl ?? 'https://example.com/acme/api/pull/42', branch: opts.branch ?? BRANCH, sha: await head(clone, opts.branch ?? BRANCH), base: 'main', method: 'squash' };
+    h.db.update('tickets', t.id, { status: 'merging', deliveryJson: { ...tickets.get(t.id).delivery, mergeGrant: { id: newId(), binding } } });
     return t.id;
   }
 
@@ -288,6 +286,55 @@ describe('mergeDone lands an open PR itself (VS-327)', () => {
     expect(tickets.comments(ticketId).some((c) => c.body.includes('landing failed'))).toBe(true);
   });
 
+  it.each(['legacy', 'retarget', 'push', 'merged elsewhere'] as const)('withdraws stale authority on %s and refuses retries', async scenario => {
+    await git(['checkout', '-b', BRANCH], clone);
+    await commit(clone, 'a.ts', 'reviewed', 'feat: reviewed');
+    await git(['push', 'origin', BRANCH], clone);
+    const ticketId = await fileMergingTicket('task', null);
+    if (scenario === 'legacy') h.db.update('tickets', ticketId, { deliveryJson: {} });
+    if (scenario === 'push') {
+      await commit(clone, 'a.ts', 'unreviewed', 'feat: unreviewed');
+      await git(['push', 'origin', BRANCH], clone);
+    }
+    await git(['checkout', 'main'], clone);
+    let reads = 0;
+    const forge = openPrForge({ prState: async () => ({
+      state: scenario === 'merged elsewhere' ? 'merged' : 'open',
+      baseRefName: scenario === 'merged elsewhere' || (scenario === 'retarget' && ++reads === 3) ? 'edge' : 'main',
+      ciState: 'success',
+    }) });
+    h.ctx.registries.forges.set('github', forge);
+    await expect(tickets.mergeDone(AGENT, ticketId, {})).rejects.toMatchObject({ code: 'merge_unverified' });
+    expect(tickets.get(ticketId)).toMatchObject({ status: 'in_review', delivery: { mergeGrant: null } });
+    await expect(tickets.mergeDone(AGENT, ticketId, {})).rejects.toMatchObject({ code: 'wrong_status' });
+    expect(forge.mergePr).not.toHaveBeenCalled();
+    expect(openspecArchiveAfterMerge).not.toHaveBeenCalled();
+  });
+
+  it('persists the daemon CI trigger SHA and pins a resumed merge to it', async () => {
+    requireCi = true;
+    await git(['checkout', '-b', BRANCH], clone);
+    await commit(clone, 'a.ts', 'reviewed', 'feat: reviewed');
+    await git(['push', 'origin', BRANCH], clone);
+    const reviewed = await head(clone);
+    await git(['checkout', 'main'], clone);
+    const url = 'https://example.com/acme/api/pull/467';
+    const ticketId = await fileMergingTicket('task', null, { prUrl: url });
+    const waiting = openPrForge({ hasCiWorkflows: async () => true, hasUsableCheckRun: async () => false });
+    h.ctx.registries.forges.set('github', waiting);
+    await expect(tickets.mergeDone(AGENT, ticketId, {})).rejects.toMatchObject({ code: 'merge_checks_pending' });
+    const trigger = await head(origin, BRANCH);
+    expect(await head(origin, BRANCH + '^')).toBe(reviewed);
+    expect(tickets.get(ticketId).delivery?.['mergeGrant']).toMatchObject({ binding: { sha: trigger } });
+    await tickets.stop();
+    tickets = createTicketsService(h.ctx, h.deps);
+    h.services.tickets = tickets;
+    const resumed = openPrForge({ prState: async () => ({ state: 'open', ciState: 'success' }) });
+    h.ctx.registries.forges.set('github', resumed);
+    expect((await tickets.mergeDone(AGENT, ticketId, {})).status).toBe('done');
+    expect(resumed.mergePr).toHaveBeenCalledWith(clone, url, 'squash', trigger);
+  });
+
   it('rejects checks_pending without merging', async () => {
     await git(['checkout', '-b', BRANCH], clone);
     await commit(clone, 'a.ts', 'export const a = 1;\n', 'feat: a');
@@ -358,13 +405,13 @@ describe('mergeDone lands an open PR itself (VS-327)', () => {
 
     await git(['checkout', 'main'], clone);
 
-    const ticketA = await fileMergingTicket('change', 'add-resize', { branch: BRANCH_A, prUrl: 'https://example.com/pr/101' });
+    const ticketA = await fileMergingTicket('change', 'add-resize', { branch: BRANCH_A, prUrl: 'https://example.com/acme/api/pull/101' });
     h.ctx.registries.forges.set('github', forgeFor(BRANCH_A));
     const nextA = await tickets.mergeDone(AGENT, ticketA, {});
     expect(nextA.status).toBe('done');
 
     // Ticket B's branch was cut from the same base as A's, before A landed — it is now stale.
-    const ticketB = await fileMergingTicket('change', 'add-rename', { branch: BRANCH_B, prUrl: 'https://example.com/pr/102' });
+    const ticketB = await fileMergingTicket('change', 'add-rename', { branch: BRANCH_B, prUrl: 'https://example.com/acme/api/pull/102' });
     h.ctx.registries.forges.set('github', forgeFor(BRANCH_B));
     const nextB = await tickets.mergeDone(AGENT, ticketB, {});
     expect(nextB.status).toBe('done');
@@ -394,13 +441,13 @@ describe('mergeDone lands an open PR itself (VS-327)', () => {
 
     await git(['checkout', 'main'], clone);
 
-    const ticketA = await fileMergingTicket('task', null, { branch: BRANCH_A, prUrl: 'https://example.com/pr/201' });
+    const ticketA = await fileMergingTicket('task', null, { branch: BRANCH_A, prUrl: 'https://example.com/acme/api/pull/201' });
     h.ctx.registries.forges.set('github', forgeFor(BRANCH_A));
     const nextA = await tickets.mergeDone(AGENT, ticketA, {});
     expect(nextA.status).toBe('done');
 
     // Ticket B's branch was cut from the same base, before A landed — merely stale, no conflict.
-    const ticketB = await fileMergingTicket('task', null, { branch: BRANCH_B, prUrl: 'https://example.com/pr/202' });
+    const ticketB = await fileMergingTicket('task', null, { branch: BRANCH_B, prUrl: 'https://example.com/acme/api/pull/202' });
     h.ctx.registries.forges.set('github', forgeFor(BRANCH_B));
     // A single mergeDone call succeeds directly: the daemon rebases the stale branch itself and
     // lands it, rather than rejecting so a worker has to re-sync and call mergeDone again.

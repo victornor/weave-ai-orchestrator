@@ -1,3 +1,4 @@
+import { MergeDrift, mergeCopy, verifyPr, type MergeBinding, type PrEvidence } from './merge-binding.js';
 import { newId, nowIso, ticketRow, type Db } from '@weave-ai/db';
 import {
   OcError, LIVENESS_STATUSES, TERMINAL_TICKET_STATUSES, NAMED_CARD_OPTION_KEYS, estimateTokens, landingBranchOf, yoloEnabled, visualPlanArtifactEnabled, deleteBranchAfterMergeEnabled,
@@ -59,7 +60,7 @@ function sameGitSha(a: string, b: string): boolean {
   return x === y || x.startsWith(y) || y.startsWith(x);
 }
 
-interface ProjectRow { id: string; slug: string; clonePath: string; openspecEnabled: number; policies: Record<string, unknown> | null }
+interface ProjectRow { gitUrl: string; defaultBranch: string; landingBranch: string | null; id: string; slug: string; clonePath: string; openspecEnabled: number; policies: Record<string, unknown> | null }
 
 const TERMINAL = new Set<TicketStatus>(TERMINAL_TICKET_STATUSES);
 // VS-541: statuses that mean work has begun. `approved` is permission, not work, so it is not here.
@@ -170,7 +171,7 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
   }
   function project(id: string | null): ProjectRow | null {
     if (!id) return null;
-    return db.get<ProjectRow>('SELECT id, slug, clone_path, openspec_enabled, policies_json FROM projects WHERE id = ?', [id]) ?? null;
+    return db.get<ProjectRow>('SELECT id, slug, git_url, default_branch, landing_branch, clone_path, openspec_enabled, policies_json FROM projects WHERE id = ?', [id]) ?? null;
   }
   /**
    * VS-568: on a project that lands before it promotes, a merge card says where the work is landing
@@ -211,6 +212,13 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
     return !!db.get<{ n: number }>('SELECT COUNT(*) n FROM ticket_work_products WHERE ticket_id = ?', [ticketId])?.n;
   }
   function mergeApproved(t: Ticket): boolean {
+    // An earlier approval on the same ticket cannot authorize a replacement PR.
+    if (prProduct(t) && (projectFor(t)?.policies?.['deliveryMode'] ?? ctx.config.defaults.deliveryMode) === 'pr') {
+      const grant = grantOf(t);
+      if (!grant?.id || !grant.binding) return false;
+      if (t.autoMerge) return true;
+      return !!db.get("SELECT id FROM decisions WHERE id = ? AND ticket_id = ? AND kind = 'merge_approval' AND status = 'answered' AND answer_key = 'approve'", [grant.id, t.id]);
+    }
     if (t.autoMerge) return true;
     const d = db.get<{ n: number }>(
       "SELECT COUNT(*) n FROM decisions WHERE ticket_id = ? AND kind = 'merge_approval' AND status = 'answered' AND answer_key = 'approve'",
@@ -321,7 +329,7 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
     if (own) return own;
     if (!t.assigneeRoleId) return null;
     return db.get<ProjectRow>(
-      'SELECT p.id, p.slug, p.clone_path, p.openspec_enabled, p.policies_json FROM projects p JOIN roles r ON r.project_id = p.id WHERE r.id = ?',
+      'SELECT p.id, p.slug, p.git_url, p.default_branch, p.landing_branch, p.clone_path, p.openspec_enabled, p.policies_json FROM projects p JOIN roles r ON r.project_id = p.id WHERE r.id = ?',
       [t.assigneeRoleId],
     ) ?? null;
   }
@@ -857,6 +865,69 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
    * hand-off wake — are suppressed. Everything observable (status event, activity, board, weaver)
    * still happens.
    */
+  const SYSTEM: Actor = { kind: 'system', id: null };
+  function prProduct(t: Ticket) {
+    return db.get<{ url: string | null }>("SELECT url FROM ticket_work_products WHERE ticket_id = ? AND type = 'pull_request' ORDER BY created_at DESC, rowid DESC LIMIT 1", [t.id]);
+  }
+
+  function sourceBranch(t: Ticket) {
+    return db.get<{ branch: string }>("SELECT branch FROM worktrees WHERE ticket_id = ? AND status != 'removed' ORDER BY created_at DESC LIMIT 1", [t.id])?.branch ?? ticketBranchFor(t);
+  }
+
+  async function reviewBinding(t: Ticket, expected?: MergeBinding): Promise<MergeBinding | null> {
+    const pr = prProduct(t);
+    const p = projectFor(t);
+    if (!pr || (p?.policies?.['deliveryMode'] ?? ctx.config.defaults.deliveryMode) !== 'pr') {
+      if (expected) throw new MergeDrift('PR delivery changed');
+      return null;
+    }
+    const forge = ctx.registries.forges.get('github');
+    if (!p || !pr.url || !forge || !existsSync(p.clonePath)) throw new OcError('merge_unverified', 'Cannot verify PR without project clone, URL and forge');
+    const branch = sourceBranch(t);
+    const rev = await git(['rev-parse', '--verify', 'refs/heads/' + branch], p.clonePath);
+    if (!rev.ok) throw new OcError('merge_unverified', 'Cannot verify local branch ' + branch);
+    const state = await forge.prState(p.clonePath, pr.url).catch(() => null);
+    if (!state) throw new OcError('merge_unverified', 'Cannot read PR ' + pr.url);
+    const current = get(t.id);
+    const fresh = projectFor(current);
+    if (!fresh || fresh.id !== p.id || (fresh.policies?.['deliveryMode'] ?? ctx.config.defaults.deliveryMode) !== 'pr' || prProduct(current)?.url !== pr.url || sourceBranch(current) !== branch || state.state !== 'open') {
+      throw new MergeDrift('Delivery changed or PR is no longer open');
+    }
+    if (branch === fresh.defaultBranch || branch === fresh.landingBranch) {
+      throw new MergeDrift('A shared branch cannot be landed as a ticket branch. Use project promotion');
+    }
+    return verifyPr({ ...fresh, policies: fresh.policies ?? {} }, current, pr.url, branch, rev.stdout.trim(), state, expected);
+  }
+
+  function raiseMergeApproval(actor: Actor, t: Ticket, binding: MergeBinding | null, repair = false) {
+    const copy = binding && mergeCopy(binding);
+    const wp = db.get<{ url: string | null; title: string | null }>('SELECT url, title FROM ticket_work_products WHERE ticket_id = ? ORDER BY created_at DESC LIMIT 1', [t.id]);
+    deps().decisions.create(actor, {
+      ticketId: t.id, kind: 'merge_approval', owner: 'human',
+      title: `${copy?.label ?? landVerb(t)} for ${t.identifier}: ${t.title}`,
+      target: binding ? { mergeBinding: binding } : undefined,
+      context: copy?.context ?? (wp?.url ? `Work product: ${wp.url}` : 'The worker delivered its work product.') + (repair ? ' (Re-raised: the previous approval was lost.)' : ''),
+      options: [
+        { key: NAMED_CARD_OPTION_KEYS.merge_approval.approve, label: copy?.label ?? landOptionLabel(t), recommended: true },
+        { key: NAMED_CARD_OPTION_KEYS.merge_approval.changes, label: 'Request changes', description: 'Send it back to the worker.' },
+      ],
+      allowFreeText: true,
+      correlationKey: `merge_approval:${t.id}`,
+      askedByAgentId: t.workerId,
+      askedInRunId: actor.runId ?? null,
+    });
+  }
+
+  type Grant = { id: string; binding: MergeBinding };
+  function grantOf(t: Ticket) { return t.delivery?.['mergeGrant'] as Grant | undefined; }
+
+  async function invalidateGrant(t: Ticket, reason: string) {
+    const current = get(t.id);
+    if (current.status !== 'merging' || grantOf(current)?.id !== grantOf(t)?.id) return;
+    touch(t.id, { autoMerge: false, deliveryJson: { ...current.delivery, mergeGrant: null } });
+    await transition(SYSTEM, t.id, { to: 'in_review', note: reason }, { quiet: true });
+  }
+
   async function transition(actor: Actor, id: string, input: TransitionInput, opts: { quiet?: true } = {}): Promise<Ticket> {
     {
       const cur = get(id);
@@ -891,7 +962,11 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
     let planBody: string | null = null;
     // VS-889: no merge approval is ever raised for a draft pull request. The check runs before the
     // write so a refused transition leaves the ticket where it was, with no card to answer.
-    if (to === 'in_review' && !t.autoMerge && !opts.quiet) await ensurePullRequestMergeable(t);
+    let binding: MergeBinding | null = null;
+    if (to === 'in_review' && !opts.quiet) {
+      await ensurePullRequestMergeable(t);
+      binding = await reviewBinding(t);
+    }
     if (to === 'proposed' && t.kind === 'change') {
       // VS-578: the ticket's own binding decides its path, never the project's live mode, so a flip
       // cannot strand a ticket in flight. A bound ticket validates OpenSpec as before; an unbound one
@@ -914,6 +989,9 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
 
     const now = nowIso();
     const patch: Record<string, unknown> = { status: to };
+    if (to === 'in_review' && !opts.quiet) {
+      patch.deliveryJson = { ...t.delivery, mergeGrant: t.autoMerge && binding ? { id: newId(), binding } : null };
+    }
     if (to === 'blocked') {
       patch.blockedTransitionAt = now;
       // The status this ticket is about to lose, recorded so resuming or unblocking it later can
@@ -955,20 +1033,7 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
       raisePlanApproval(actor, next);
     }
     if (to === 'in_review' && !next.autoMerge && !opts.quiet) {
-      const wp = db.get<{ url: string | null; title: string | null }>('SELECT url, title FROM ticket_work_products WHERE ticket_id = ? ORDER BY created_at DESC LIMIT 1', [t.id]);
-      deps().decisions.create(actor, {
-        ticketId: t.id, kind: 'merge_approval', owner: 'human',
-        title: `${landVerb(next)} for ${next.identifier}: ${next.title}`,
-        context: wp?.url ? `Work product: ${wp.url}` : 'The worker delivered its work product.',
-        options: [
-          { key: NAMED_CARD_OPTION_KEYS.merge_approval.approve, label: landOptionLabel(next), recommended: true },
-          { key: NAMED_CARD_OPTION_KEYS.merge_approval.changes, label: 'Request changes', description: 'Send it back to the worker.' },
-        ],
-        allowFreeText: true,
-        correlationKey: `merge_approval:${t.id}`,
-        askedByAgentId: next.workerId,
-        askedInRunId: actor.runId ?? null,
-      });
+      raiseMergeApproval(actor, next, binding);
     }
     // A YOLO ticket's merge decision stays open until its work is ready to land; the sweep is what
     // knows how to wait for that, so it runs for a YOLO ticket as well as an `autoMerge` one.
@@ -1129,10 +1194,7 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
     if (mode !== 'pr') return;
     const forge = ctx.registries.forges.get('github');
     if (!forge?.prState) return;
-    const url = db.get<{ url: string }>(
-      "SELECT url FROM ticket_work_products WHERE ticket_id = ? AND type = 'pull_request' AND url IS NOT NULL ORDER BY created_at DESC LIMIT 1",
-      [t.id],
-    )?.url;
+    const url = prProduct(t)?.url;
     if (!url) return;
     const state = await forge.prState(p.clonePath, url).catch((e: unknown) => {
       log.warn({ err: String(e), ticketId: t.id, url }, 'could not read the pull request before raising a merge approval');
@@ -1153,6 +1215,53 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
   }
 
   const service: TicketsService = {
+    async observeMergeRefs(id, url, state) {
+      // A temporary retarget observed during CI must not disappear when the base
+      // is restored. SHA checks stay at approval and landing, where preparation
+      // pushes can be distinguished from an unrelated revision.
+      const t = get(id);
+      if (prProduct(t)?.url !== url || (t.status !== 'merging' && t.status !== 'in_review')) return false;
+      const decision = t.status === 'in_review' ? openApproval(id, 'merge_approval') : null;
+      const binding = decision
+        ? deps().decisions.get(decision).target?.['mergeBinding'] as MergeBinding | undefined
+        : grantOf(t)?.binding;
+      if (!binding || (state.baseRefName === binding.base && state.headRefName === binding.branch && state.isCrossRepository === false)) return false;
+      const reason = new MergeDrift(`Expected ${binding.branch} → ${binding.base}, observed ${state.headRefName} → ${state.baseRefName}`).message;
+      if (t.status === 'merging') await invalidateGrant(t, reason);
+      else {
+        if (decision) deps().decisions.supersede(SYSTEM, decision, reason);
+        touch(id, { autoMerge: false, deliveryJson: { ...t.delivery, mergeGrant: null } });
+        systemComment(id, reason, SYSTEM);
+      }
+      return true;
+    },
+
+    async prepareMergeApproval(d) {
+      if (!d.ticketId) return;
+      const t = get(d.ticketId);
+      const expected = d.target?.['mergeBinding'] as MergeBinding | undefined;
+      try {
+        const binding = await reviewBinding(t, expected);
+        if (!binding) return;
+        if (!expected) throw new MergeDrift('Unbound approval');
+        const copy = mergeCopy(binding);
+        if (!d.title.startsWith(copy.label + ' for ') || d.context !== copy.context ||
+            d.options.find(o => o.key === NAMED_CARD_OPTION_KEYS.merge_approval.approve)?.label !== copy.label) {
+          throw new MergeDrift('Approval copy does not match verified delivery');
+        }
+        return () => {
+          const current = get(t.id);
+          if (current.status !== 'in_review' || openApproval(t.id, 'merge_approval') !== d.id) throw new MergeDrift('Approval superseded');
+          touch(t.id, { deliveryJson: { ...current.delivery, mergeGrant: { id: d.id, binding } } });
+        };
+      } catch (e) {
+        if (e instanceof MergeDrift && openApproval(t.id, 'merge_approval') === d.id) {
+          deps().decisions.supersede(SYSTEM, d.id, e.message);
+          systemComment(t.id, e.message, SYSTEM);
+        }
+        throw e;
+      }
+    },
     create(actor, input: TicketCreateInput, sessionId?: string) {
       if (actor.kind === 'agent' && actor.id && db.get('SELECT id FROM employees WHERE id=?',[actor.id])) {
         throw new OcError('forbidden','An employee may only propose a ticket for human approval.');
@@ -1846,7 +1955,7 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
       for (const t of rows) {
         const names = new Set<string>([ticketBranchFor(t)]);
         for (const w of db.all<{ branch: string }>('SELECT branch FROM worktrees WHERE ticket_id = ?', [t.id])) names.add(w.branch);
-        const pr = db.get<{ url: string | null }>("SELECT url FROM ticket_work_products WHERE ticket_id = ? AND type = 'pull_request' ORDER BY created_at DESC LIMIT 1", [t.id]);
+        const pr = prProduct(t);
         for (const branch of names) {
           const remoteSha = heads.get(branch);
           if (!remoteSha || seen.has(branch)) continue;
@@ -1888,6 +1997,11 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
           // ticket of the project shares, and reconciliation can call mergeDone outside the queue.
           const p = project;
           const mode = ((p.policies as { deliveryMode?: string } | null)?.deliveryMode ?? ctx.config.defaults.deliveryMode) as 'pr' | 'local-branch';
+          if (mode !== 'pr' && grantOf(t)) {
+            const error = new MergeDrift('Delivery mode changed');
+            await invalidateGrant(t, error.message);
+            throw error;
+          }
           // VS-327 design.md Decision 2: freshness check, daemon rebase, archive, push, merge,
           // verify and fast-forward are all one project-serialized critical section — never two
           // separate ones either side of the merge, or a ticket landing on the same project
@@ -1899,19 +2013,37 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
             const beforeSha = (await git(['rev-parse', 'HEAD'], p.clonePath, 15_000)).stdout.trim() || null;
             let mergeCommit: string | undefined;
             if (mode === 'pr') {
-              const pr = db.get<{ url: string | null }>("SELECT url FROM ticket_work_products WHERE ticket_id = ? AND type = 'pull_request' ORDER BY created_at DESC LIMIT 1", [t.id]);
-              if (pr?.url) {
+              const pr = prProduct(t);
+              if (!pr?.url) throw new MergeDrift('Missing PR work product');
+              {
                 const forge = ctx.registries.forges.get('github');
-                const state = forge ? await forge.prState(p.clonePath, pr.url).catch(() => null) : null;
-                cleanupTarget = { project: p, branch, prUrl: pr.url };
-                if (state && state.state === 'closed') {
-                  throw new OcError('merge_unverified', `pull request is closed, not merged`, { forgeState: state.state, prUrl: pr.url });
-                }
-                if (forge && state && state.state !== 'merged') {
+                const grant = grantOf(t);
+                if (!grant?.id || !grant.binding) throw new MergeDrift('Missing bound grant');
+                const url = pr.url;
+                let binding = grant.binding;
+                const verify = (state: PrEvidence) => {
+                  const current = get(t.id);
+                  const fresh = deps().projects.get(p.id);
+                  if (current.status !== 'merging' || current.projectId !== p.id || grantOf(current)?.id !== grant.id ||
+                      prProduct(current)?.url !== url || sourceBranch(current) !== branch ||
+                      (fresh.policies['deliveryMode'] ?? ctx.config.defaults.deliveryMode) !== 'pr') {
+                    throw new MergeDrift('Queued delivery changed');
+                  }
+                  verifyPr(fresh, current, url, branch, binding.sha, state, binding, info.method);
+                };
+                const read = async () => {
+                  const state = await forge?.prState(p.clonePath, url).catch(() => null);
+                  if (!state) throw new OcError('merge_unverified', 'Cannot verify PR with forge');
+                  verify(state);
+                  return state;
+                };
+                const state = await read();
+                cleanupTarget = { project: p, branch, prUrl: url };
+                if (forge && state.state === 'open') {
                   // Not yet merged: the daemon lands it now (VS-327), archiving the ticket's own
                   // OpenSpec change onto its branch first (if it has one) and merging with the
                   // project's configured method — the worker no longer runs `gh pr merge` itself.
-                  const method = info.method ?? String((p.policies as { mergeMethod?: string } | null)?.mergeMethod ?? 'squash');
+                  const method = binding.method;
                   // A landing failure other than "checks still pending" is real: the worker already
                   // learns of it synchronously (this call's own thrown error), but a comment leaves a
                   // durable trail for anyone reviewing the ticket later too (task 2.7). No `unblock`
@@ -1926,6 +2058,19 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
                   try {
                     outcome = await attemptArchiveThenMerge({
                       clonePath: p.clonePath, branch, landingBranch: landingBranchOf(p, t), changeName: t.openspecChangeName, forge, prUrl: pr.url, method,
+                      authority: {
+                        sha: binding.sha,
+                        verify: observed => {
+                          verify(observed);
+                          if (observed.state !== 'open') throw new MergeDrift('PR no longer open');
+                        },
+                        advance: sha => {
+                          const current = get(t.id);
+                          if (!sha || grantOf(current)?.id !== grant.id) throw new MergeDrift('Merge grant changed');
+                          binding = { ...binding, sha };
+                          touch(t.id, { deliveryJson: { ...current.delivery, mergeGrant: { ...grant, binding } } });
+                        },
+                      },
                       // VS-787: a task is often a small fix whose worker never wrote the change the
                       // ticket was bound to; that is "nothing to archive", not a landing failure.
                       missingChangeIsOk: t.kind === 'task',
@@ -1944,6 +2089,7 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
                       scratch: { stateDir: ctx.paths.state, projectSlug: p.slug, label: t.identifier },
                     });
                   } catch (e) {
+                    if (e instanceof MergeDrift) throw e;
                     const action = `landing failed: ${e instanceof Error ? e.message : String(e)}`;
                     systemComment(t.id, action, actor);
                     recordActivity(db, ws, actor, 'ticket.merge_archive_failed', 'ticket', t.id, { error: action }, t.id);
@@ -1963,8 +2109,11 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
                   if (outcome.kind === 'checks_failed') {
                     return failLanding('required checks failed on the archived branch');
                   }
-                  mergeCommit = outcome.mergeCommit;
-                  trustedMerge = outcome.mergeCommit;
+                  const after = await read();
+                  if (after.state !== 'merged' || !after.mergeCommit || (outcome.mergeCommit && after.mergeCommit !== outcome.mergeCommit)) {
+                    throw new OcError('merge_unverified', 'Forge did not confirm the expected merge');
+                  }
+                  mergeCommit = trustedMerge = after.mergeCommit;
                   archivedByNewFlow = true;
                   newFlowArchivedAs = outcome.archivedAs;
                 } else if (state?.state === 'merged' && state.mergeCommit) {
@@ -1979,13 +2128,10 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
                   }
                   mergeCommit = state.mergeCommit;
                   trustedMerge = state.mergeCommit;
-                }
+                } else throw new OcError('merge_unverified', 'No verified merge commit');
               }
             }
-            // VS-232 — both halves are load-bearing, do not simplify:
-            // 1. Use the forge's merge commit for this PR (caller SHA is a cross-check; omitting it is fine).
-            // 2. When the forge is unreachable, do not forward the worker's SHA: ancestry of any
-            //    commit already on the landing branch would close a ticket that never merged.
+            // VS-232: only the verified forge commit can prove containment.
             const result = await landDelivery(ctx.config, p, t, branch, mergeCommit ? { mergeCommit } : undefined);
             if (p.knowledgeRepoEnabled && beforeSha) {
               try {
@@ -2003,9 +2149,13 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
               }
             }
             return result;
+          }).catch(async e => {
+            if (e instanceof MergeDrift) await invalidateGrant(t, e.message);
+            throw e;
           });
           recordActivity(db, ws, actor, 'ticket.delivery_landed', 'ticket', t.id, { ...landInfo }, t.id);
-        } else log.warn({ ticketId: t.id }, 'mergeDone: no project clone available; skipping delivery landing');
+        } else if (prProduct(t)) throw new OcError('merge_unverified', 'No project clone for PR');
+        else log.warn({ ticketId: t.id }, 'mergeDone: no project clone available; skipping delivery landing');
       } else {
         // VS-683: a ticket with no project can never actually land anything here — the block above
         // never even runs. That is fine for a ticket that has nothing to land, but silently falling
@@ -2066,10 +2216,10 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
           db.insert('ticket_work_products', {
             id: newId(), ticketId: t.id, runId: actor.runId ?? null, type: 'commit', provider: 'git', externalId: recordedSha,
             url: null, title: `merge ${recordedSha.slice(0, 12)}`, state: 'merged', isPrimary: false,
-            metadataJson: { method: info.method ?? null }, createdAt: nowIso(), updatedAt: nowIso(),
+            metadataJson: { method: grantOf(t)?.binding.method ?? info.method ?? null }, createdAt: nowIso(), updatedAt: nowIso(),
           });
         }
-        const delivery = { ...(t.delivery ?? {}), merged: true, mergeCommit: recordedSha ?? landInfo?.head ?? null, method: info.method ?? landInfo?.mode ?? null, archivedAs, landed: landInfo?.detail ?? null, ...(landInfo?.landing ? { landedOn: landInfo.landing, landedSha: landInfo.landingHead } : {}) };
+        const delivery = { ...get(t.id).delivery, merged: true, mergeCommit: recordedSha ?? landInfo?.head ?? null, method: grantOf(t)?.binding.method ?? info.method ?? landInfo?.mode ?? null, archivedAs, landed: landInfo?.detail ?? null, ...(landInfo?.landing ? { landedOn: landInfo.landing, landedSha: landInfo.landingHead } : {}) };
         const updated = touch(t.id, { status: 'done', completedAt: nowIso(), deliveryJson: delivery, unblockJson: null, mergeQueuedAt: null, mergeStartedAt: null });
         recordActivity(db, ws, actor, 'ticket.merged', 'ticket', t.id, { mergeCommit: recordedSha, archivedAs, skipped }, t.id);
         ctx.events.emit('ticket.merged', 'ticket', t.id, { ticketId: t.id, mergeCommit: recordedSha, archivedAs, skipped });
@@ -2104,11 +2254,11 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
           const policies = (project?.policies ?? {}) as { deliveryMode?: string; requireCi?: boolean };
           const mode = policies.deliveryMode ?? ctx.config.defaults.deliveryMode;
           if (mode === 'pr' && policies.requireCi !== false && project) {
-            const pr = db.get<{ url: string | null }>("SELECT url FROM ticket_work_products WHERE ticket_id = ? AND type = 'pull_request' ORDER BY created_at DESC LIMIT 1", [t.id]);
+            const pr = prProduct(t);
             const forge = ctx.registries.forges.get('github');
             if (pr?.url && forge) {
               const state = await forge.prState(project.clonePath, pr.url).catch(() => null);
-              if (!state) continue;
+              if (!state || await service.observeMergeRefs(t.id, pr.url, state)) continue;
               prHead = state.headSha ?? null;
               if (state.ciState === 'pending') continue;
               if (state.ciState === 'failure') { recordAutoMergeHold(t, 'auto-merge is waiting: CI is red on the PR', prHead); continue; }
@@ -2119,9 +2269,23 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
           // approval opens. An `auto_merge` ticket has none, so it transitions directly as before.
           const pending = openApproval(t.id, 'merge_approval');
           if (pending) await autoApprove(t, pending);
-          else await service.transition({ kind: 'system', id: null }, t.id, { to: 'merging', note: 'auto-merge: no approval required for this ticket' });
+          else if (!t.autoMerge) continue;
+          else {
+            const grant = grantOf(t);
+            try {
+              const binding = await reviewBinding(t, grant?.binding);
+              if (binding && !grant?.binding) throw new MergeDrift('Missing automatic merge authorization');
+            } catch (e) {
+              if (e instanceof MergeDrift) {
+                touch(t.id, { autoMerge: false, deliveryJson: { ...get(t.id).delivery, mergeGrant: null } });
+                systemComment(t.id, e.message, SYSTEM);
+              }
+              throw e;
+            }
+            await service.transition({ kind: 'system', id: null }, t.id, { to: 'merging', note: 'auto-merge: no approval required for this ticket' });
+          }
           // The hold is gone: a ticket that comes back held for the same reason comments again.
-          clearAutoMergeHold(t);
+          clearAutoMergeHold(get(t.id));
           advanced++;
         } catch (e) {
           // VS-266: a YOLO ticket's merge approval can be held by a weaver concern exactly like a
@@ -2290,7 +2454,6 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
      * the way plan and merge do. An operational repair is never YOLO-answered.
      */
     async repairApprovals() {
-      const SYSTEM: Actor = { kind: 'system', id: null };
       const repaired: Array<{ id: string; identifier: string; kind: 'plan_approval' | 'merge_approval' | 'action_approval' }> = [];
 
       const proposed = db
@@ -2320,24 +2483,13 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
         // request. A pass that cannot make it ready raises nothing and is retried by the next sweep.
         try {
           await ensurePullRequestMergeable(get(t.id));
+          const binding = await reviewBinding(t);
+          if (get(t.id).status !== 'in_review' || openApproval(t.id, 'merge_approval')) continue;
+          raiseMergeApproval(SYSTEM, t, binding, true);
         } catch (e) {
-          log.warn({ err: String(e), ticketId: t.id }, 'not re-raising a merge approval for a draft pull request');
+          log.warn({ err: String(e), ticketId: t.id }, 'cannot verify pull request for replacement approval');
           continue;
         }
-        const wp = db.get<{ url: string | null }>("SELECT url FROM ticket_work_products WHERE ticket_id = ? ORDER BY created_at DESC LIMIT 1", [t.id]);
-        deps().decisions.create(SYSTEM, {
-          ticketId: t.id, kind: 'merge_approval', owner: 'human',
-          title: `${landVerb(t)} for ${t.identifier}: ${t.title}`,
-          context: `${wp?.url ? `Work product: ${wp.url}` : 'The worker delivered its work product.'} (Re-raised: the previous approval was lost.)`,
-          options: [
-            { key: NAMED_CARD_OPTION_KEYS.merge_approval.approve, label: landOptionLabel(t), recommended: true },
-            { key: NAMED_CARD_OPTION_KEYS.merge_approval.changes, label: 'Request changes', description: 'Send it back to the worker.' },
-          ],
-          allowFreeText: true,
-          correlationKey: `merge_approval:${t.id}`,
-          askedByAgentId: t.workerId,
-          askedInRunId: null,
-        });
         // Not auto-answered here even under YOLO: `autoMergeSweep` already answers a pending
         // merge_approval on a YOLO ticket every tick, so it picks this one up on its own next pass.
         repaired.push({ id: t.id, identifier: t.identifier, kind: 'merge_approval' });

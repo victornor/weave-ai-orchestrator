@@ -1,3 +1,4 @@
+import { publishReviewHead, reviewPr } from '../testing/review-pr.js';
 /**
  * VS-670: the decision-centric safety net beside `autoMergeSweep`. A reviewed auto-approval the
  * daemon could not resolve must be caught and, where the daemon can still grant it, granted — or at
@@ -38,7 +39,7 @@ describe('stale reviewed-approval sweep (VS-670)', () => {
       validateForProposed: vi.fn(async () => ({ ok: true as const, plan: '# Plan\n\n## Proposal\nbody' })),
       archiveAfterMerge: vi.fn(async () => ({ archivedAs: null, skipped: null })),
     } as never;
-    h.ctx.registries.forges.set('github', { prState: async () => ({ state: 'open' as const, ciState, headSha }) } as never);
+    h.ctx.registries.forges.set('github', { prState: async () => ({ ...reviewPr, state: 'open' as const, ciState, headSha }) } as never);
     tickets = createTicketsService(h.ctx, h.deps);
     decisions = createDecisionsService(h.ctx, h.deps);
     h.services.tickets = tickets;
@@ -63,7 +64,8 @@ describe('stale reviewed-approval sweep (VS-670)', () => {
   }
 
   async function deliver(t: Ticket): Promise<Ticket> {
-    tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: 'https://example.com/pr/1' });
+    headSha = await publishReviewHead(h, t.id);
+    tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: reviewPr.url });
     h.db.update('tickets', t.id, { status: 'in_progress' });
     return tickets.transition(AGENT, t.id, { to: 'in_review' });
   }

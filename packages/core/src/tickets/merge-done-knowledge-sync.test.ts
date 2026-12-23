@@ -96,11 +96,12 @@ describe('mergeDone syncs knowledge for an opted-in project (VS-358)', () => {
     const squashSha = await head(origin);
 
     const t = tickets.create(HUMAN, { kind: 'task', title: `Note ${entry}`, projectId: h.projectId, assigneeRoleId: h.roleId });
-    tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: 'https://example.com/pr/1' });
+    tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: 'https://example.com/acme/api/pull/1' });
     h.db.insert('worktrees', { id: newId(), projectId: h.projectId, ticketId: t.id, agentId: null, provider: 'git', path: clone, branch, status: 'active', createdAt: nowIso() });
-    h.db.update('tickets', t.id, { status: 'merging' });
+    const binding = { url: 'https://example.com/acme/api/pull/1', branch: branch, sha: await head(clone, branch), base: 'main', method: 'squash' };
+    h.db.update('tickets', t.id, { status: 'merging', deliveryJson: { ...tickets.get(t.id).delivery, mergeGrant: { id: newId(), binding } } });
     h.ctx.registries.forges.set('github', {
-      id: 'github', detect: async () => true, prState: async () => ({ state: 'merged' as const, mergeCommit: squashSha }), mergePr: async () => ({}),
+      id: 'github', detect: async () => true, prState: async () => ({ state: 'merged' as const, url: 'https://example.com/acme/api/pull/1', baseRefName: 'main', headRefName: branch, isCrossRepository: false, headSha: await head(clone, branch), mergeCommit: squashSha }), mergePr: async () => ({}),
     });
     const next = await tickets.mergeDone(AGENT, t.id, { mergeCommit: squashSha, method: 'squash' });
     expect(next.status).toBe('done');

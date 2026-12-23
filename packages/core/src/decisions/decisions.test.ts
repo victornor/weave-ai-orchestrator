@@ -414,7 +414,7 @@ describe('decisions', () => {
       h.services.workers = { spawnForTicket: vi.fn(async () => ({ id: 'unused' })), relaunch: vi.fn(async () => undefined) } as never;
       const t = ticket();
       const workerId = h.addWorker(t.id);
-      tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: 'https://example.com/pr/1' });
+      tickets.addWorkProduct(AGENT, t.id, { type: 'branch', title: 'work' });
       h.db.update('tickets', t.id, { status: 'in_review' });
       h.db.insert('decisions', {
         id: newId(), workspaceId: h.workspaceId, ticketId: t.id, kind: 'merge_approval', owner: 'human', title: 'Merge?',
@@ -642,7 +642,7 @@ describe('decisions', () => {
   it('merge approval approve moves the ticket to merging and wakes the worker', async () => {
     const t = ticket();
     const workerId = h.addWorker(t.id);
-    tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: 'https://example.com/pr/1' });
+    tickets.addWorkProduct(AGENT, t.id, { type: 'branch', title: 'work' });
     h.db.update('tickets', t.id, { status: 'in_review' });
     const d = decisions.create(AGENT, { ticketId: t.id, kind: 'merge_approval', title: 'Merge?', askedByAgentId: workerId });
     markLooked(d.id);
@@ -655,7 +655,7 @@ describe('decisions', () => {
     async function mergeCardFor(landingBranch: string | null): Promise<{ title: string; label: string | undefined }> {
       h.db.update('projects', h.projectId, { landingBranch });
       const t = ticket({ kind: 'task' });
-      tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: 'https://example.com/pr/9' });
+      tickets.addWorkProduct(AGENT, t.id, { type: 'branch', title: 'work' });
       h.db.update('tickets', t.id, { status: 'in_progress' });
       await tickets.transition(HUMAN, t.id, { to: 'in_review' });
       const d = decisions.list({ ticketId: t.id }).find((x) => x.kind === 'merge_approval')!;
@@ -1494,7 +1494,7 @@ describe('decisions', () => {
 
       const t2 = ticket({ title: 'Merge this' });
       const worker2 = h.addWorker(t2.id);
-      tickets.addWorkProduct(AGENT, t2.id, { type: 'pull_request', url: 'https://example.com/pr/1' });
+      tickets.addWorkProduct(AGENT, t2.id, { type: 'branch', title: 'work' });
       h.db.update('tickets', t2.id, { status: 'in_review', workerId: worker2 });
       const merge = decisions.create(AGENT, {
         ticketId: t2.id, kind: 'merge_approval', title: 'Merge?', askedByAgentId: worker2,
@@ -1640,7 +1640,7 @@ describe('decisions', () => {
     it('lifts the hold when a merge approval held by a concern is redelivered: the fresh decision starts unseen', async () => {
       const t = ticket();
       h.db.update('tickets', t.id, { status: 'in_progress' });
-      tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: 'https://example.com/pr/1' });
+      tickets.addWorkProduct(AGENT, t.id, { type: 'branch', title: 'work' });
       await tickets.transition(AGENT, t.id, { to: 'in_review' });
       const firstMerge = decisions.list({ ticketId: t.id, status: ['open'] }).find((d) => d.kind === 'merge_approval')!;
       decisions.review(conductor(), firstMerge.id, { status: 'concerns', note: 'the diff still has the debug log' });

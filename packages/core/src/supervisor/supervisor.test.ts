@@ -806,6 +806,17 @@ describe('supervisor scheduled passes', () => {
         h.ctx.registries.forges.set('github', { id: 'github', detect: async () => true, prState, mergePr: async () => ({}) } as never);
       }
 
+      it('preserves the grant advanced while the forge poll was outstanding', async () => {
+        const ticketId = seedMergingPr();
+        const mergeGrant = { id: 'approval', binding: { sha: 'prepared' } };
+        setForge(vi.fn(async () => {
+          h.db.update('tickets', ticketId, { deliveryJson: { mergeGrant } });
+          return { state: 'open', ciState: 'pending', headSha: 'previous' };
+        }));
+        await supervisor.tick();
+        expect(h.db.get<{ delivery: unknown }>('SELECT delivery_json FROM tickets WHERE id = ?', [ticketId])?.delivery).toMatchObject({ mergeGrant });
+      });
+
       it('wakes the worker once when the checks go pending → success', async () => {
         let ciState: 'pending' | 'success' = 'pending';
         const prState = vi.fn(async (): Promise<MergePrState> => ({ state: 'open', ciState, headSha: 'sha-1', checks: { passed: 1, total: 2 } }));
@@ -1125,7 +1136,7 @@ describe('supervisor scheduled passes', () => {
       h.ctx.registries.forges.set('github', { id: 'github', detect: async () => true, prState: async () => ({ state: 'merged' as const, mergeCommit: 'cafe1234' }), mergePr: async () => ({}) });
       const ticketId = seedPrTicket();
       await supervisor.tick();
-      expect(mergeDone).toHaveBeenCalledWith({ kind: 'system', id: null }, ticketId, { mergeCommit: 'cafe1234', method: 'forge' });
+      expect(mergeDone).toHaveBeenCalledWith({ kind: 'system', id: null }, ticketId, { mergeCommit: 'cafe1234' });
     });
 
     describe('a finished ticket\'s false merge claim (VS-683)', () => {

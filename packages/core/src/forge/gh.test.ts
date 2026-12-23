@@ -400,6 +400,11 @@ describe('pullRequestDiff', () => {
 });
 
 describe('prState', () => {
+  it('refuses to infer an open PR from missing state', async () => {
+    fakeGh('{}');
+    await expect(new GhForge().prState(home, 'https://github.com/acme/api/pull/77')).rejects.toMatchObject({ code: 'merge_unverified' });
+  });
+
   it('reports the pull request head when gh returns one (VS-365)', async () => {
     fakeGh(JSON.stringify({ state: 'OPEN', headRefOid: 'abc123def456' }));
     const state = await new GhForge().prState(home, 'https://github.com/acme/api/pull/77');

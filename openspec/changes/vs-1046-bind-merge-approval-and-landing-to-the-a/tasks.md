@@ -1,7 +1,7 @@
 ## 1. Establish PR identity
 
-- [ ] 1.1 Extend forge state and test structured repository, base, head and SHA reads plus expected-head merge arguments with a fake gh.
-- [ ] 1.2 Implement shared intent and method verification. Test inherited and explicit branches, wrong repository or source, conflicting method and incomplete evidence.
+- [x] 1.1 Extend forge state and test structured repository, base, head and SHA reads plus expected-head merge arguments with a fake gh.
+- [x] 1.2 Implement shared intent and method verification. Test inherited and explicit branches, wrong repository or source, conflicting method and incomplete evidence.
 
 ## 2. Bind decisions
 

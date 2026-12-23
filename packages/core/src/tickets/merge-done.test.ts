@@ -77,12 +77,13 @@ describe('mergeDone forge-confirmed merge commit (VS-232)', () => {
 
   async function fileMergingTicket(): Promise<string> {
     const t = tickets.create(HUMAN, { kind: 'change', title: 'Add dark mode', projectId: h.projectId, assigneeRoleId: h.roleId });
-    tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: 'https://example.com/pr/42' });
+    tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: 'https://example.com/acme/api/pull/42' });
     h.db.insert('worktrees', {
       id: newId(), projectId: h.projectId, ticketId: t.id, agentId: null, provider: 'git',
       path: clone, branch: BRANCH, status: 'active', createdAt: nowIso(),
     });
-    h.db.update('tickets', t.id, { status: 'merging' });
+    const binding = { url: 'https://example.com/acme/api/pull/42', branch: BRANCH, sha: await head(clone, BRANCH), base: 'main', method: 'squash' };
+    h.db.update('tickets', t.id, { status: 'merging', deliveryJson: { ...tickets.get(t.id).delivery, mergeGrant: { id: newId(), binding } } });
     return t.id;
   }
 
@@ -128,7 +129,7 @@ describe('mergeDone forge-confirmed merge commit (VS-232)', () => {
     h.ctx.registries.forges.set('github', {
       id: 'github',
       detect: async () => true,
-      prState: async () => ({ state: 'merged' as const, mergeCommit: squashSha }),
+      prState: async () => ({ state: 'merged' as const, url: 'https://example.com/acme/api/pull/42', baseRefName: 'main', headRefName: BRANCH, isCrossRepository: false, headSha: await head(clone, BRANCH), mergeCommit: squashSha }),
       mergePr: async () => ({}),
     });
 
@@ -142,7 +143,7 @@ describe('mergeDone forge-confirmed merge commit (VS-232)', () => {
     h.ctx.registries.forges.set('github', {
       id: 'github',
       detect: async () => true,
-      prState: async () => ({ state: 'merged' as const, mergeCommit: squashSha }),
+      prState: async () => ({ state: 'merged' as const, url: 'https://example.com/acme/api/pull/42', baseRefName: 'main', headRefName: BRANCH, isCrossRepository: false, headSha: await head(clone, BRANCH), mergeCommit: squashSha }),
       mergePr: async () => ({}),
     });
 
@@ -152,13 +153,13 @@ describe('mergeDone forge-confirmed merge commit (VS-232)', () => {
         details: expect.objectContaining({
           reported: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
           forge: squashSha,
-          prUrl: 'https://example.com/pr/42',
+          prUrl: 'https://example.com/acme/api/pull/42',
         }),
       });
     expect(tickets.get(ticketId).status).toBe('merging');
   });
 
-  it('still lands a last-to-land squash when the forge is unreachable, without the worker SHA', async () => {
+  it('refuses a last-to-land squash when the forge is unreachable, without the worker SHA', async () => {
     const { ticketId } = await squashMergedTicket();
     h.ctx.registries.forges.set('github', {
       id: 'github',
@@ -167,8 +168,7 @@ describe('mergeDone forge-confirmed merge commit (VS-232)', () => {
       mergePr: async () => ({}),
     });
 
-    const next = await tickets.mergeDone(AGENT, ticketId, {});
-    expect(next.status).toBe('done');
+    await expect(tickets.mergeDone(AGENT, ticketId, {})).rejects.toMatchObject({ code: 'merge_unverified' });
   });
 
   it('uses the forge SHA when the worker omits mergeCommit, including an intervening squash', async () => {
@@ -176,7 +176,7 @@ describe('mergeDone forge-confirmed merge commit (VS-232)', () => {
     h.ctx.registries.forges.set('github', {
       id: 'github',
       detect: async () => true,
-      prState: async () => ({ state: 'merged' as const, mergeCommit: squashSha }),
+      prState: async () => ({ state: 'merged' as const, url: 'https://example.com/acme/api/pull/42', baseRefName: 'main', headRefName: BRANCH, isCrossRepository: false, headSha: await head(clone, BRANCH), mergeCommit: squashSha }),
       mergePr: async () => ({}),
     });
 
@@ -204,7 +204,7 @@ describe('mergeDone forge-confirmed merge commit (VS-232)', () => {
     h.ctx.registries.forges.set('github', {
       id: 'github',
       detect: async () => true,
-      prState: async () => ({ state: 'merged' as const, mergeCommit: squashSha }),
+      prState: async () => ({ state: 'merged' as const, url: 'https://example.com/acme/api/pull/42', baseRefName: 'main', headRefName: BRANCH, isCrossRepository: false, headSha: await head(clone, BRANCH), mergeCommit: squashSha }),
       mergePr: async () => ({}),
     });
     const fix = "'runtime-credentials/serialized-refresh' declares retire_capabilities, but the spec holds content the merge cannot safely account for and deleting the file would take with it. Move it into `## Purpose` or a canonical requirement, or delete the spec by hand.";

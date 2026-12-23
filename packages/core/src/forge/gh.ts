@@ -7,6 +7,7 @@ import { sh } from '../util/exec.js';
 interface GhCheck { name?: string; context?: string; workflowName?: string; state?: string; conclusion?: string; status?: string; detailsUrl?: string; targetUrl?: string; startedAt?: string }
 
 interface GhPrView {
+  url?: string; baseRefName?: string; headRefName?: string; isCrossRepository?: boolean;
   state?: string;
   mergeCommit?: { oid?: string } | null;
   statusCheckRollup?: GhCheck[] | null;
@@ -94,7 +95,7 @@ function toFile(f: { path?: string; additions?: number; deletions?: number }): F
   return { path: f.path ?? '', additions: f.additions ?? 0, deletions: f.deletions ?? 0 };
 }
 
-/** `gh` state is `OPEN` | `MERGED` | `CLOSED`; anything unrecognised is treated as open, as `prState` does. */
+/** `gh` state is `OPEN` | `MERGED` | `CLOSED`; list entries with unknown state are treated as open. */
 function prStateOf(raw: string | undefined): 'open' | 'merged' | 'closed' {
   const s = (raw ?? 'OPEN').toUpperCase();
   return s === 'MERGED' ? 'merged' : s === 'CLOSED' ? 'closed' : 'open';
@@ -262,14 +263,18 @@ export class GhForge implements ForgeAdapter {
     return r.ok;
   }
 
-  async prState(cwd: string, url: string): Promise<{ state: 'open' | 'merged' | 'closed'; mergeCommit?: string; ciState?: 'pending' | 'success' | 'failure' | 'none'; checks?: { passed: number; total: number }; checkDetails?: ForgeCheck[]; headSha?: string; mergeState?: ForgeMergeState; isDraft?: boolean }> {
-    const r = await sh('gh', ['pr', 'view', url, '--json', 'state,mergeCommit,statusCheckRollup,headRefOid,mergeStateStatus,isDraft'], { cwd, timeoutMs: 60_000, env: { NO_COLOR: '1' } });
+  async prState(cwd: string, url: string): Promise<{ url?: string; baseRefName?: string; headRefName?: string; isCrossRepository?: boolean; state: 'open' | 'merged' | 'closed'; mergeCommit?: string; ciState?: 'pending' | 'success' | 'failure' | 'none'; checks?: { passed: number; total: number }; checkDetails?: ForgeCheck[]; headSha?: string; mergeState?: ForgeMergeState; isDraft?: boolean }> {
+    const r = await sh('gh', ['pr', 'view', url, '--json', 'state,mergeCommit,statusCheckRollup,headRefOid,mergeStateStatus,isDraft,url,baseRefName,headRefName,isCrossRepository'], { cwd, timeoutMs: 60_000, env: { NO_COLOR: '1' } });
     if (!r.ok) throw new OcError('internal', `gh pr view failed: ${r.stderr.trim().slice(0, 300)}`, { url });
     let doc: GhPrView;
     try { doc = JSON.parse(r.stdout) as GhPrView; } catch { throw new OcError('internal', 'gh pr view returned invalid JSON', { url }); }
-    const raw = (doc.state ?? 'OPEN').toUpperCase();
+    const raw = doc.state?.toUpperCase();
+    if (raw !== 'OPEN' && raw !== 'CLOSED' && raw !== 'MERGED') {
+      throw new OcError('merge_unverified', 'gh pr view returned no recognized PR state', { url });
+    }
     const state = raw === 'MERGED' ? 'merged' : raw === 'CLOSED' ? 'closed' : 'open';
     return {
+      url: doc.url, baseRefName: doc.baseRefName, headRefName: doc.headRefName, isCrossRepository: doc.isCrossRepository,
       state, mergeCommit: doc.mergeCommit?.oid, ciState: rollupState(doc.statusCheckRollup),
       checks: checkTally(doc.statusCheckRollup),
       // VS-481: the same rollup, by name, so a card can say which checks are pending or failed.
@@ -278,9 +283,9 @@ export class GhForge implements ForgeAdapter {
     };
   }
 
-  async mergePr(cwd: string, url: string, method: string): Promise<{ mergeCommit?: string }> {
+  async mergePr(cwd: string, url: string, method: string, expectedHead?: string): Promise<{ mergeCommit?: string }> {
     const flag = method === 'merge' ? '--merge' : method === 'rebase' ? '--rebase' : '--squash';
-    const r = await sh('gh', ['pr', 'merge', url, flag], { cwd, timeoutMs: 300_000, env: { NO_COLOR: '1' } });
+    const r = await sh('gh', ['pr', 'merge', url, flag, ...(expectedHead ? ['--match-head-commit', expectedHead] : [])], { cwd, timeoutMs: 300_000, env: { NO_COLOR: '1' } });
     if (!r.ok) throw new OcError('merge_unverified', `gh pr merge failed: ${(r.stderr || r.stdout).trim().slice(0, 300)}`, { url, method });
     const after = await this.prState(cwd, url).catch(() => null);
     return { mergeCommit: after?.mergeCommit };

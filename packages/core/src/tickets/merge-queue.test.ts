@@ -34,7 +34,7 @@ describe('merge queue', () => {
   /** A ticket sitting in `in_review` with an answered merge approval, so `merging` is reachable. */
   function approved(title: string, opts: { worker?: boolean } = {}): Ticket {
     const t = tickets.create(HUMAN, { kind: 'change', title, projectId: h.projectId, assigneeRoleId: h.roleId });
-    tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: `https://example.com/${title}` });
+    tickets.addWorkProduct(AGENT, t.id, { type: 'branch', title });
     h.db.update('tickets', t.id, { status: 'in_review' });
     h.db.insert('decisions', {
       id: newId(), workspaceId: h.workspaceId, ticketId: t.id, kind: 'merge_approval', owner: 'human', title: 'Merge?',

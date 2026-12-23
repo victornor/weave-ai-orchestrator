@@ -263,7 +263,7 @@ describe('tickets', () => {
     const t = tickets.create(AGENT, { kind: 'task', title: 'Anchored', projectId: h.projectId });
     tickets.assign(HUMAN, t.id, h.roleId);
     await tickets.transition(SYSTEM, t.id, { to: 'in_progress' });
-    tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: 'u' });
+    tickets.addWorkProduct(AGENT, t.id, { type: 'branch', title: 'work' });
     await tickets.transition(AGENT, t.id, { to: 'in_review' });
     await tickets.transition(HUMAN, t.id, { to: 'done', note: 'ending: done — reviewed without merging' });
     expect(tickets.get(t.id).createdRunId).toBe('run-1');
@@ -346,7 +346,7 @@ describe('tickets', () => {
             const t = make({ kind: kind as TicketKind, title: `${kind} ${from}->${to}` });
             const blocker = make({ title: 'blocker' });
             // Satisfy every guard: an open blocker, an unblock path, a work product and auto-merge.
-            tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: 'https://example.com/pr/1' });
+            tickets.addWorkProduct(AGENT, t.id, { type: 'branch', title: 'work' });
             h.db.update('tickets', t.id, { status: from, autoMerge: 1 });
             const allowed = canTransition(kind as TicketKind, from as TicketStatus, to as TicketStatus);
             // VS-250: `merging -> done` stays graph-legal (mergeDone finishes that ticket), but the
@@ -385,7 +385,7 @@ describe('tickets', () => {
     it('refuses merging -> done through transition() and names merge-done, for change and task', async () => {
       for (const kind of ['change', 'task'] as const) {
         const t = make({ kind, title: `${kind} merging` });
-        tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: 'https://example.com/pr/1' });
+        tickets.addWorkProduct(AGENT, t.id, { type: 'branch', title: 'work' });
         h.db.update('tickets', t.id, { status: 'merging', autoMerge: 1 });
         await expect(tickets.transition(SYSTEM, t.id, { to: 'done', note: 'ending stated for the guard' })).rejects.toMatchObject({
           code: 'invalid_disposition',
@@ -471,7 +471,7 @@ describe('tickets', () => {
 
         // `in_review` must not supersede or re-raise the open merge card the human may be about to tap.
         const t = make({ kind: 'change', title: 'in review' });
-        tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: 'https://example.com/pr/1' });
+        tickets.addWorkProduct(AGENT, t.id, { type: 'branch', title: 'work' });
         const cardId = newId();
         h.db.insert('decisions', {
           id: cardId, workspaceId: h.workspaceId, ticketId: t.id, kind: 'merge_approval', owner: 'human',
@@ -588,7 +588,7 @@ describe('tickets', () => {
     describe('direct delivery (VS-541)', () => {
       it('delivers a change ticket straight from approved to in_review and raises the merge approval', async () => {
         const t = make({ kind: 'change' });
-        tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: 'https://example.com/pr/1' });
+        tickets.addWorkProduct(AGENT, t.id, { type: 'branch', title: 'work' });
         h.db.update('tickets', t.id, { status: 'approved' });
         decisions.create.mockClear();
         const done = await tickets.transition(AGENT, t.id, { to: 'in_review' });
@@ -605,7 +605,7 @@ describe('tickets', () => {
 
       it('delivers a task with a diff straight from todo, and finishes a no-diff task from todo', async () => {
         const withDiff = make({ kind: 'task', title: 'With a diff' });
-        tickets.addWorkProduct(AGENT, withDiff.id, { type: 'pull_request', url: 'u' });
+        tickets.addWorkProduct(AGENT, withDiff.id, { type: 'branch', title: 'work' });
         expect((await tickets.transition(AGENT, withDiff.id, { to: 'in_review' })).status).toBe('in_review');
 
         const noDiff = make({ kind: 'task', title: 'No diff' });
@@ -638,7 +638,7 @@ describe('tickets', () => {
 
       it('records started_at on a direct delivery that never entered in_progress', async () => {
         const t = make({ kind: 'task', title: 'Direct stamp' });
-        tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: 'u' });
+        tickets.addWorkProduct(AGENT, t.id, { type: 'branch', title: 'work' });
         expect(tickets.get(t.id).startedAt).toBeNull();
         await tickets.transition(AGENT, t.id, { to: 'in_review' });
         expect(tickets.get(t.id).startedAt).not.toBeNull();
@@ -653,14 +653,14 @@ describe('tickets', () => {
 
     it('rejects merging without an approved merge decision', async () => {
       const t = make();
-      tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: 'u' });
+      tickets.addWorkProduct(AGENT, t.id, { type: 'branch', title: 'work' });
       h.db.update('tickets', t.id, { status: 'in_review' });
       await expect(tickets.transition(AGENT, t.id, { to: 'merging' })).rejects.toMatchObject({ code: 'merge_not_approved' });
     });
 
     it('allows merging once a merge_approval was answered approve', async () => {
       const t = make();
-      tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: 'u' });
+      tickets.addWorkProduct(AGENT, t.id, { type: 'branch', title: 'work' });
       h.db.update('tickets', t.id, { status: 'in_review' });
       h.db.insert('decisions', {
         id: newId(), workspaceId: h.workspaceId, ticketId: t.id, kind: 'merge_approval', owner: 'human', title: 'Merge?',
@@ -817,7 +817,7 @@ describe('tickets', () => {
     it('delivers a task with commits through in_review and a merge approval, and lands it as today', async () => {
       const t = await taskInProgress();
       await makeWorktree(t, 1);
-      tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: 'u' });
+      tickets.addWorkProduct(AGENT, t.id, { type: 'branch', title: 'work' });
       decisions.create.mockClear();
       expect((await tickets.transition(AGENT, t.id, { to: 'in_review' })).status).toBe('in_review');
       expect(decisions.create).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ kind: 'merge_approval', ticketId: t.id }));
@@ -1210,7 +1210,7 @@ describe('tickets', () => {
 
     it('opens a merge_approval on in_review unless auto_merge is set', async () => {
       const t = make({ kind: 'task' });
-      tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: 'u' });
+      tickets.addWorkProduct(AGENT, t.id, { type: 'branch', title: 'work' });
       h.db.update('tickets', t.id, { status: 'in_progress' });
       await tickets.transition(AGENT, t.id, { to: 'in_review' });
       expect(decisions.create).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ kind: 'merge_approval' }));
@@ -1221,7 +1221,7 @@ describe('tickets', () => {
 
       decisions.create.mockClear();
       const auto = make({ kind: 'task', autoMerge: true, title: 'auto' });
-      tickets.addWorkProduct(AGENT, auto.id, { type: 'pull_request', url: 'u' });
+      tickets.addWorkProduct(AGENT, auto.id, { type: 'branch', title: 'work' });
       h.db.update('tickets', auto.id, { status: 'in_progress' });
       await tickets.transition(AGENT, auto.id, { to: 'in_review' });
       expect(decisions.create).not.toHaveBeenCalled();
@@ -1682,7 +1682,7 @@ describe('tickets', () => {
   describe('mergeDone', () => {
     it('archives the openspec change and completes the ticket', async () => {
       const t = make();
-      tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: 'u' });
+      tickets.addWorkProduct(AGENT, t.id, { type: 'branch', title: 'work' });
       h.db.update('tickets', t.id, { status: 'merging' });
       const next = await tickets.mergeDone(AGENT, t.id, { mergeCommit: 'abc1234', method: 'squash' });
       expect(openspec.archiveAfterMerge).toHaveBeenCalledWith(t.id);
@@ -2137,7 +2137,13 @@ describe('tickets', () => {
   });
 
   describe('a merge approval is never raised for a draft pull request (VS-889)', () => {
-    const PR_URL = 'https://example.com/pr/7';
+    const PR_URL = 'https://example.com/acme/api/pull/7';
+    const branch = 'ac/test-review';
+    const ready = async (clone: string) => {
+      await git(['init', '-b', branch], clone);
+      await git(['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'review'], clone);
+      return { url: PR_URL, baseRefName: 'main', headRefName: branch, isCrossRepository: false, headSha: (await git(['rev-parse', 'HEAD'], clone)).stdout.trim() };
+    };
     const forgeWith = (over: Partial<ForgeAdapter> = {}): ForgeAdapter => ({
       id: 'github',
       detect: async () => true,
@@ -2147,6 +2153,7 @@ describe('tickets', () => {
     });
     const inProgressWithPr = () => {
       const t = make({ kind: 'task' });
+      h.db.insert('worktrees', { id: newId(), projectId: h.projectId, ticketId: t.id, agentId: null, provider: 'git', path: h.root, branch, status: 'active', createdAt: nowIso() });
       tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: PR_URL });
       h.db.update('tickets', t.id, { status: 'in_progress' });
       return t;
@@ -2159,10 +2166,11 @@ describe('tickets', () => {
 
     it('brings a draft out of draft before it creates the merge approval', async () => {
       const clone = useClone();
+      const evidence = await ready(clone);
       const order: string[] = [];
       const markPullRequestReady = vi.fn(async () => { order.push('ready'); return { changed: true }; });
       h.ctx.registries.forges.set('github', forgeWith({
-        prState: async () => ({ state: 'open' as const, ciState: 'none' as const, isDraft: true }),
+        prState: async () => ({ state: 'open' as const, ciState: 'none' as const, ...evidence, isDraft: order.length === 0 }),
         markPullRequestReady,
       }));
       decisions.create.mockImplementation((() => { order.push('card'); return { id: newId() }; }) as never);
@@ -2208,9 +2216,10 @@ describe('tickets', () => {
 
     it('leaves a pull request that is not a draft alone and raises the card', async () => {
       const clone = useClone();
+      const evidence = await ready(clone);
       const markPullRequestReady = vi.fn(async () => ({ changed: true }));
       h.ctx.registries.forges.set('github', forgeWith({
-        prState: async () => ({ state: 'open' as const, ciState: 'success' as const, isDraft: false }),
+        prState: async () => ({ state: 'open' as const, ciState: 'success' as const, ...evidence, isDraft: false }),
         markPullRequestReady,
       }));
       const t = inProgressWithPr();

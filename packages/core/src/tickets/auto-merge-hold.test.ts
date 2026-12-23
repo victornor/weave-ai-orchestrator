@@ -1,3 +1,4 @@
+import { publishReviewHead, reviewPr } from '../testing/review-pr.js';
 /**
  * VS-472: `autoMergeSweep` runs on every supervisor tick (~15 s). It used to post an identical
  * "auto-merge is waiting" comment on every pass, flooding a held ticket's thread. It now records the
@@ -37,7 +38,7 @@ describe('auto-merge waiting comments (VS-472)', () => {
       validateForProposed: vi.fn(async () => ({ ok: true as const, plan: '# Plan\n\n## Proposal\nbody' })),
       archiveAfterMerge: vi.fn(async () => ({ archivedAs: null, skipped: null })),
     } as never;
-    h.ctx.registries.forges.set('github', { prState: async () => ({ state: 'open' as const, ciState, headSha }) } as never);
+    h.ctx.registries.forges.set('github', { prState: async () => ({ ...reviewPr, state: 'open' as const, ciState, headSha }) } as never);
     tickets = createTicketsService(h.ctx, h.deps);
     decisions = createDecisionsService(h.ctx, h.deps);
     h.services.tickets = tickets;
@@ -59,7 +60,8 @@ describe('auto-merge waiting comments (VS-472)', () => {
 
   /** Deliver a ticket: a PR work product and the `in_review` transition that raises the approval. */
   async function deliver(t: Ticket): Promise<Ticket> {
-    tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: 'https://example.com/pr/1' });
+    headSha = await publishReviewHead(h, t.id);
+    tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: reviewPr.url });
     h.db.update('tickets', t.id, { status: 'in_progress' });
     return tickets.transition(AGENT, t.id, { to: 'in_review' });
   }

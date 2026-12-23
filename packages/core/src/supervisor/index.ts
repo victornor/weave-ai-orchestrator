@@ -1227,6 +1227,7 @@ export function createSupervisor(ctx: WorkspaceContext, deps: () => CoreServices
         return null;
       });
       if (!pr) continue;
+      if (pr.baseRefName && await deps().tickets.observeMergeRefs(row.ticketId, row.url, pr)) continue;
       const stateChanged = pr.state !== row.state;
       // VS-328: the check tally changes while the PR stays open (CI running), so it is compared and
       // written independently of the state change — otherwise it would freeze at the last state move.
@@ -1280,7 +1281,7 @@ export function createSupervisor(ctx: WorkspaceContext, deps: () => CoreServices
       } else {
         try {
           // VS-232: mergeDone treats this forge SHA as the trusted merge commit when verifying landing.
-          await deps().tickets.mergeDone(SYSTEM, row.ticketId, { mergeCommit: pr.mergeCommit, method: 'forge' });
+          await deps().tickets.mergeDone(SYSTEM, row.ticketId, { mergeCommit: pr.mergeCommit });
           log.info({ ticket: row.identifier, mergeCommit: pr.mergeCommit }, 'reconciliation completed a merge with no live worker');
         } catch (e) { log.warn({ ticket: row.identifier, err: String(e) }, 'reconciliation mergeDone failed'); }
       }
@@ -1394,7 +1395,12 @@ export function createSupervisor(ctx: WorkspaceContext, deps: () => CoreServices
       });
       if (!pr) continue;
 
-      const stored = row.delivery ?? {};
+      if (pr.baseRefName && await deps().tickets.observeMergeRefs(row.id, row.url, pr)) continue;
+      // The forge read may overlap grant invalidation or a daemon preparation push.
+      // Never restore the delivery snapshot captured before that await.
+      const stored = ctx.db.get<{ delivery: Record<string, unknown> | null }>(
+        'SELECT delivery_json FROM tickets WHERE id = ?', [row.id],
+      )?.delivery ?? {};
       const ciState = pr.ciState ?? null;
       const checks = pr.checks ?? null;
       const checkDetails = pr.checkDetails ?? null;

@@ -1,3 +1,4 @@
+import { publishReviewHead, reviewPr } from '../testing/review-pr.js';
 /**
  * YOLO mode (PLAN §15): the daemon answers a ticket's plan and merge approvals itself. Real tickets
  * and real decisions, because the point of the mode is what ends up in the `decisions` table.
@@ -37,7 +38,7 @@ describe('YOLO mode', () => {
       validateForProposed: vi.fn(async () => ({ ok: true as const, plan: '# Plan\n\n## Proposal\nbody' })),
       archiveAfterMerge: vi.fn(async () => ({ archivedAs: null, skipped: null })),
     } as never;
-    h.ctx.registries.forges.set('github', { prState: async () => ({ state: 'open' as const, ciState, headSha }) } as never);
+    h.ctx.registries.forges.set('github', { prState: async () => ({ ...reviewPr, state: 'open' as const, ciState, headSha }) } as never);
     tickets = createTicketsService(h.ctx, h.deps);
     decisions = createDecisionsService(h.ctx, h.deps);
     h.services.tickets = tickets;
@@ -80,7 +81,8 @@ describe('YOLO mode', () => {
 
   /** Deliver a ticket: a PR work product and the `in_review` transition that raises the approval. */
   async function deliver(t: Ticket): Promise<Ticket> {
-    tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: 'https://example.com/pr/1' });
+    headSha = await publishReviewHead(h, t.id);
+    tickets.addWorkProduct(AGENT, t.id, { type: 'pull_request', url: reviewPr.url });
     h.db.update('tickets', t.id, { status: 'in_progress' });
     return tickets.transition(AGENT, t.id, { to: 'in_review' });
   }
@@ -148,6 +150,52 @@ describe('YOLO mode', () => {
   });
 
   describe('merge approvals', () => {
+    it('refuses a null-branch task targeting main and binds the repaired edge card to fresh evidence', async () => {
+      h.db.update('projects', h.projectId, { landingBranch: 'edge' });
+      const t = change({ kind: 'task' });
+      h.addWorker(t.id);
+      let base = 'main';
+      h.ctx.registries.forges.set('github', { prState: async () => ({
+        ...reviewPr, state: 'open', baseRefName: base, ciState, headSha,
+      }) } as never);
+      await expect(deliver(t)).rejects.toMatchObject({ code: 'merge_unverified' });
+      expect(only(t.id, 'merge_approval')).toBeUndefined();
+      base = 'edge';
+      await tickets.transition(AGENT, t.id, { to: 'in_review' });
+      const card = only(t.id, 'merge_approval')!;
+      expect(card.title).toMatch(/^Land on edge for /);
+      expect(card.context).toContain(`ac/test-review@${headSha} → edge (merge method: squash)`);
+      expect(card.target?.['mergeBinding']).toEqual({ url: reviewPr.url, branch: reviewPr.headRefName, base, sha: headSha, method: 'squash' });
+      await markLooked(card.id);
+      base = 'main';
+      await expect(decisions.answer(HUMAN, card.id, { key: 'approve' })).rejects.toMatchObject({ code: 'merge_unverified' });
+      expect(decisions.get(card.id).status).toBe('superseded');
+      base = 'edge';
+      expect(await tickets.autoMergeSweep()).toBe(0);
+      await tickets.repairApprovals();
+      const fresh = decisions.list({ ticketId: t.id }).find(d => d.status === 'open')!;
+      expect(fresh.target).toEqual(card.target);
+      expect(fresh.id).not.toBe(card.id);
+      await markLooked(fresh.id);
+      await decisions.answer(HUMAN, fresh.id, { key: 'approve' });
+      expect(tickets.get(t.id).delivery?.['mergeGrant']).toEqual({ id: fresh.id, binding: card.target?.['mergeBinding'] });
+    });
+
+    it('requires a new card after an automatic delivery is retargeted while CI waits', async () => {
+      const t = change({ autoMerge: true });
+      h.addWorker(t.id);
+      await deliver(t);
+      const forge = h.ctx.registries.forges.get('github')!;
+      const original = forge.prState;
+      forge.prState = async () => ({ ...reviewPr, state: 'open', headSha, baseRefName: 'other', ciState: 'pending' });
+      expect(await tickets.autoMergeSweep()).toBe(0);
+      forge.prState = original;
+      expect(tickets.get(t.id)).toMatchObject({ autoMerge: false, delivery: { mergeGrant: null } });
+      expect(await tickets.autoMergeSweep()).toBe(0);
+      await tickets.repairApprovals();
+      expect(only(t.id, 'merge_approval')?.status).toBe('open');
+    });
+
     it('holds the merge approval while unseen, and grants it as the system once looked and green', async () => {
       const t = change();
       h.addWorker(t.id);
@@ -180,7 +228,7 @@ describe('YOLO mode', () => {
       const merge = only(t.id, 'merge_approval')!;
       await markLooked(merge.id, 'the diff is clean', headSha);
 
-      headSha = 'b'.repeat(40);
+      headSha = await publishReviewHead(h, t.id);
       expect(await tickets.autoMergeSweep()).toBe(0);
       expect(tickets.get(t.id).status).toBe('in_review');
       expect(tickets.comments(t.id).some((c) => c.body === 'auto-merge is waiting: the weaver has not reviewed the current head yet')).toBe(true);
@@ -193,6 +241,12 @@ describe('YOLO mode', () => {
       expect(String(reReview[0]!.input.reason)).toContain(headSha.slice(0, 12));
 
       await markLooked(merge.id, 're-read at the new head', headSha);
+      expect(await tickets.autoMergeSweep()).toBe(0);
+      expect(decisions.get(merge.id).status).toBe('superseded');
+      await tickets.repairApprovals();
+      const replacement = decisions.list({ ticketId: t.id }).find(d => d.status === 'open')!;
+      expect(replacement.target?.['mergeBinding']).toMatchObject({ sha: headSha });
+      await markLooked(replacement.id, 'reviewed replacement', headSha);
       expect(await tickets.autoMergeSweep()).toBe(1);
       expect(tickets.get(t.id).status).toBe('merging');
     });
@@ -378,7 +432,9 @@ describe('YOLO mode', () => {
     it('still treats a ticket with neither a project nor a role as mode off', async () => {
       const t = tickets.create(HUMAN, { kind: 'change', title: 'Workspace-level work', projectId: null, assigneeRoleId: null });
       h.addWorker(t.id);
-      await deliver(t);
+      tickets.addWorkProduct(AGENT, t.id, { type: 'branch', title: 'work' });
+      h.db.update('tickets', t.id, { status: 'in_progress' });
+      await tickets.transition(AGENT, t.id, { to: 'in_review' });
       const merge = only(t.id, 'merge_approval')!;
       await markLooked(merge.id, 'the diff is clean');
 

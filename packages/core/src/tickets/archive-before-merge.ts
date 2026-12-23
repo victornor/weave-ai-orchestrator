@@ -8,6 +8,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { OcError } from '@weave-ai/shared';
 import type { ForgeAdapter } from '@weave-ai/plugin-sdk';
+import { MergeDrift, type PrEvidence } from './merge-binding.js';
 import { git } from '../util/git.js';
 import * as cli from '../openspec/cli.js';
 import { fillArchivedCapabilityPurposes } from '../openspec/purpose.js';
@@ -94,6 +95,8 @@ async function rebuildArchiveFromLandingTip(worktreePath: string, landingRef: st
 }
 
 export interface ArchiveThenMergeOpts {
+  /** Absent only for standalone archive backfills. */
+  authority?: { sha: string; verify(state: PrEvidence): void; advance(sha: string): void };
   /** The project's primary clone. Its own checkout (the landing branch) is never touched. */
   clonePath: string;
   /** The ticket's own branch name, as pushed by the worker. */
@@ -211,10 +214,11 @@ export const MAX_RETRIGGER_ATTEMPTS = 3;
  * (verified on this repository), and re-running a run triggered while the pull request was a draft
  * re-evaluates the original `pull_request.draft == true` payload and skips every job again.
  */
-async function pushLandingTriggerCommit(worktreePath: string, branch: string): Promise<void> {
+async function pushLandingTriggerCommit(worktreePath: string, branch: string, expected?: string): Promise<void> {
   const commit = await git(['commit', '--allow-empty', '-m', 'ci: trigger a pull_request run for the landing head'], worktreePath, 30_000);
   if (!commit.ok) throw new OcError('internal', `could not create the CI trigger commit: ${commit.stderr.trim().slice(0, 300)}`, { branch });
-  const push = await git(['push', '--force-with-lease', 'origin', `HEAD:refs/heads/${branch}`], worktreePath, 120_000);
+  const lease = expected ? '--force-with-lease=refs/heads/' + branch + ':' + expected : '--force-with-lease';
+  const push = await git(['push', lease, 'origin', `HEAD:refs/heads/${branch}`], worktreePath, 120_000);
   if (!push.ok) throw new OcError('internal', `push of the CI trigger commit failed: ${push.stderr.trim().slice(0, 300)}`, { branch });
 }
 
@@ -265,6 +269,14 @@ export async function attemptArchiveThenMerge(opts: ArchiveThenMergeOpts): Promi
   const landingRef = `origin/${landingBranch}`;
   const scratch = await scratchLandWorktree(clonePath, branch, scratchTarget);
   try {
+    const authority = opts.authority;
+    const head = async (): Promise<string> => {
+      const result = await git(['rev-parse', '--verify', 'HEAD'], scratch.path, 15_000);
+      const sha = result.stdout.trim();
+      if (!result.ok || !/^[0-9a-f]{40}$/.test(sha)) throw new MergeDrift('Cannot verify scratch HEAD');
+      return sha;
+    };
+    if (authority && await head() !== authority.sha) throw new MergeDrift('Fetched source differs from approval');
     let changed = false;
     let archivedAs: string | null = null;
     let rebuilt = false;
@@ -321,16 +333,23 @@ export async function attemptArchiveThenMerge(opts: ArchiveThenMergeOpts): Promi
       // refspec — never via a local branch, which git would refuse to check out while the worker's
       // worktree holds it. `--force-with-lease` checks against the `origin/<branch>` the fetch above
       // left current, exactly as it did when the scratch worktree was on the branch.
-      const push = await git(['push', '--force-with-lease', 'origin', `HEAD:refs/heads/${branch}`], scratch.path, 120_000);
+      if (authority) authority.verify(await forge.prState(clonePath, prUrl));
+      const lease = authority ? '--force-with-lease=refs/heads/' + branch + ':' + authority.sha : '--force-with-lease';
+      const push = await git(['push', lease, 'origin', `HEAD:refs/heads/${branch}`], scratch.path, 120_000);
       if (!push.ok) throw new OcError('internal', `push of ${branch} failed: ${push.stderr.trim().slice(0, 300)}`, { branch });
     }
     // VS-466: the exact head this landing produces — the scratch worktree's HEAD after any push, and
     // the remote branch tip (fetched above) when nothing needed pushing.
-    const expectedHead = (await git(['rev-parse', 'HEAD'], scratch.path, 15_000)).stdout.trim() || null;
+    const expectedHead = await head();
+    if (authority) {
+      if (changed) authority.advance(expectedHead);
+      else if (expectedHead !== authority.sha) throw new MergeDrift('Scratch HEAD changed without a preparation push');
+    }
     const state = await forge.prState(clonePath, prUrl);
+    authority?.verify(state);
     // A rollup the forge reports for any head other than the one this landing produces is evidence
     // about a different commit, so it can never be a pass for this one: wait and re-read.
-    if (expectedHead && state.headSha && state.headSha !== expectedHead) return { kind: 'checks_pending' };
+    if (state.headSha && state.headSha !== expectedHead) return { kind: 'checks_pending' };
     if (state.ciState === 'pending') return { kind: 'checks_pending' };
     const noCiKeyForHead = noCiKey(prUrl, expectedHead);
     if (requiresCi && state.ciState === 'none') {
@@ -356,10 +375,13 @@ export async function attemptArchiveThenMerge(opts: ArchiveThenMergeOpts): Promi
           if (usable === false && attempts < MAX_RETRIGGER_ATTEMPTS) {
             retriggerAttemptsByPr.set(prUrl, attempts + 1);
             try {
-              await (opts.triggerLandingRun ?? pushLandingTriggerCommit)(scratch.path, branch);
+              if (authority) authority.verify(await forge.prState(clonePath, prUrl));
+              if (opts.triggerLandingRun) await opts.triggerLandingRun(scratch.path, branch);
+              else await pushLandingTriggerCommit(scratch.path, branch, authority?.sha);
+              if (authority) authority.advance(await head());
               retriggeredByPr.add(prUrl);
               await opts.onChecksRetriggered?.();
-            } catch { /* a failed trigger is retried on a later attempt, up to the cap */ }
+            } catch (e) { if (e instanceof MergeDrift) throw e; /* a failed trigger is retried on a later attempt, up to the cap */ }
           }
         }
         return { kind: 'checks_pending' };
@@ -385,7 +407,16 @@ export async function attemptArchiveThenMerge(opts: ArchiveThenMergeOpts): Promi
       noneSinceByHead.delete(noCiKey(prUrl, expectedHead));
     }
     if (state.ciState === 'failure') return { kind: 'checks_failed' };
-    const result = await forge.mergePr(clonePath, prUrl, method);
+    if (authority) {
+      const final = await forge.prState(clonePath, prUrl);
+      authority.verify(final);
+      if (final.ciState === 'pending') return { kind: 'checks_pending' };
+      if (final.ciState === 'failure') return { kind: 'checks_failed' };
+      if (requiresCi && state.ciState === 'success' && final.ciState !== 'success') return { kind: 'checks_pending' };
+    }
+    const result = authority
+      ? await forge.mergePr(clonePath, prUrl, method, expectedHead)
+      : await forge.mergePr(clonePath, prUrl, method);
     return { kind: 'merged', mergeCommit: result.mergeCommit, archivedAs };
   } finally {
     await scratch.dispose();

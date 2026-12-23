@@ -17,6 +17,9 @@ export interface TicketCreateInput { projectId?: string | null; kind: S.TicketKi
 export interface TicketFilter { projectId?: string; status?: S.TicketStatus[]; kind?: S.TicketKind[]; roleId?: string; workerId?: string; search?: string; limit?: number; offset?: number; includeTerminal?: boolean; sort?: 'number' | 'finished'; /** `label` blanks `description` (VS-227 chat labels). */ fields?: 'label' }
 export interface TransitionInput { to: S.TicketStatus; note?: string; unblock?: { owner: 'weaver' | 'human'; action: string }; blockedBy?: string[] }
 export interface TicketsService {
+  /** Return true if a forge poll invalidated the approval or queued grant. */
+  observeMergeRefs(id: string, url: string, state: { baseRefName?: string; headRefName?: string; isCrossRepository?: boolean }): Promise<boolean>;
+  prepareMergeApproval(d: S.Decision): Promise<void | (() => void)>;
   create(actor: Actor, input: TicketCreateInput, sessionId?: string): S.Ticket;
   get(id: string): S.Ticket;                      // id or identifier
   list(filter?: TicketFilter): Page<S.Ticket>;

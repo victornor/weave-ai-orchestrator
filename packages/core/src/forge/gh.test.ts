@@ -400,6 +400,11 @@ describe('pullRequestDiff', () => {
 });
 
 describe('prState', () => {
+  it('refuses to infer an open PR from missing state', async () => {
+    fakeGh('{}');
+    await expect(new GhForge().prState(home, 'https://github.com/acme/api/pull/77')).rejects.toMatchObject({ code: 'merge_unverified' });
+  });
+
   it('reports the pull request head when gh returns one (VS-365)', async () => {
     fakeGh(JSON.stringify({ state: 'OPEN', headRefOid: 'abc123def456' }));
     const state = await new GhForge().prState(home, 'https://github.com/acme/api/pull/77');
@@ -675,4 +680,16 @@ describe('GhForge.deleteBranch (VS-770)', () => {
     fakeGh('', 1, 'gh: Branch is protected (HTTP 422)');
     await expect(new GhForge().deleteBranch(home, 'ac/vs-1-x')).rejects.toThrow(/DELETE ref failed/);
   });
+});
+
+it('reads the actual destination and pins the reviewed commit at merge', async () => {
+  const url = 'https://github.com/acme/api/pull/42';
+  const headRefOid = 'a'.repeat(40);
+  const refs = { url, baseRefName: 'main', headRefName: 'edge', isCrossRepository: false };
+  fakeGhSequence([{ stdout: JSON.stringify({ ...refs, state: 'OPEN', headRefOid }) }, {}, { stdout: '{"state":"MERGED"}' }]);
+  const forge = new GhForge();
+  expect(await forge.prState(home, url)).toMatchObject({ ...refs, headSha: headRefOid });
+  await forge.mergePr(home, url, 'merge', headRefOid);
+  expect(calls()[0]?.at(-1)?.split(',')).toEqual(expect.arrayContaining(Object.keys(refs)));
+  expect(calls()[1]).toEqual(['pr', 'merge', url, '--merge', '--match-head-commit', headRefOid]);
 });

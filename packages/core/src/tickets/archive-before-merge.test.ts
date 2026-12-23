@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ForgeAdapter } from '@weave-ai/plugin-sdk';
+import * as gitModule from '../util/git.js';
 import { git } from '../util/git.js';
 import { pullRequestFromGh } from '../forge/gh.js';
 import { MAX_RETRIGGER_ATTEMPTS, archiveOnBranch, attemptArchiveThenMerge, isFreshAgainstLanding, rebaseOntoLanding, resetNoCiStateForTests } from './archive-before-merge.js';
@@ -411,6 +412,48 @@ describe('archive-before-merge mechanics', () => {
       });
       expect(outcome.kind).toBe('conflict');
       expect((await git(['ls-remote', origin, 'ac/archive-add-gadget'], clone)).stdout).toBe(remoteBefore);
+      await expectNoScratch();
+    });
+
+    it.each(['failed', 'empty', 'malformed', 'different'] as const)(
+      'refuses to merge when the second scratch HEAD read is %s and no push was needed', async fault => {
+        await pushBranchFromClone(BRANCH);
+        const sha = await head(clone, BRANCH);
+        const forge = fakeForge({ prState: async () => ({ state: 'open', headSha: sha }) });
+        const authority = { sha, verify: vi.fn(), advance: vi.fn() };
+        const realGit = gitModule.git;
+        let reads = 0;
+        const spy = vi.spyOn(gitModule, 'git').mockImplementation(async (args, cwd, ...rest) => {
+          const result = await realGit(args, cwd, ...rest);
+          if (args[0] !== 'rev-parse' || args.at(-1) !== 'HEAD' || ++reads !== 2) return result;
+          // Even valid-looking stdout cannot rescue a failed command.
+          if (fault === 'failed') return { ...result, ok: false, failed: true, exitCode: 1 };
+          return { ...result, stdout: fault === 'empty' ? '' : fault === 'malformed' ? 'HEAD' : 'a'.repeat(40) };
+        });
+        try {
+          await expect(attemptArchiveThenMerge({
+            clonePath: clone, branch: BRANCH, landingBranch: 'main', scratch: scratchTarget, changeName: null,
+            forge, authority, prUrl: 'https://example.com/pr/1', method: 'merge',
+          })).rejects.toMatchObject({ code: 'merge_unverified' });
+          expect(reads).toBe(2);
+          expect(forge.mergePr).not.toHaveBeenCalled();
+          expect(authority.advance).not.toHaveBeenCalled();
+        } finally { spy.mockRestore(); }
+        await expectNoScratch();
+      },
+    );
+
+    it('pins an unchanged scratch branch to its verified full SHA', async () => {
+      await pushBranchFromClone(BRANCH);
+      const sha = await head(clone, BRANCH);
+      const forge = fakeForge({ prState: async () => ({ state: 'open', headSha: sha }) });
+      const authority = { sha, verify: vi.fn(), advance: vi.fn() };
+      await attemptArchiveThenMerge({
+        clonePath: clone, branch: BRANCH, landingBranch: 'main', scratch: scratchTarget, changeName: null,
+        forge, authority, prUrl: 'https://example.com/pr/1', method: 'merge',
+      });
+      expect(forge.mergePr).toHaveBeenCalledExactlyOnceWith(clone, 'https://example.com/pr/1', 'merge', sha);
+      expect(authority.advance).not.toHaveBeenCalled();
       await expectNoScratch();
     });
 

@@ -711,7 +711,10 @@ export function createDecisionsService(ctx: WorkspaceContext, deps: () => CoreSe
     // fast-forward, head moved, remote rejected) leaves the card open. Human-only, never the daemon's
     // own grant: `execute` refuses any other actor.
     if (d.kind === 'promotion_approval' && approving) await deps().promotion.execute(actor, d);
+    const grant = d.kind === 'merge_approval' && approving && !archiveTargetOf(d)
+      ? await deps().tickets.prepareMergeApproval(d) : undefined;
     const answered = tx(db, () => {
+      grant?.();
       db.update('decisions', d.id, {
         status: 'answered' as DecisionStatus, answerKey: key, answerText: text, answerInputsJson: answerInputs,
         answeredByKind: actor.kind, answeredById: actor.id, answeredAt: nowIso(),

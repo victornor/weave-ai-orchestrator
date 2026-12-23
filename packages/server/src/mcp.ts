@@ -9,7 +9,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprot
 import { OcError, type ToolResult, MCP_SERVER_NAME } from '@weave-ai/shared';
 import { getLogger } from '@weave-ai/core';
 import type { AppDeps, AppEnv } from './types.js';
-import { runTool, toolListFor, type ToolCtx } from './tools.js';
+import { TOOLS, runTool, toolListFor, type ToolCtx } from './tools.js';
 
 const log = getLogger('http', { component: 'mcp' });
 
@@ -38,25 +38,67 @@ export function capListResult(result: ToolResult<unknown>, cap: number): ToolRes
   return { ok: true, data: { ...data, items: [], truncated: true } };
 }
 
+const coreNames = new Set(TOOLS.map(t => t.name));
+
+function requestTrace(runId: string) {
+  const started = performance.now();
+  let stage = 'request';
+  let tool: string | undefined;
+  let calls = 0;
+  function record(outcome: string, status?: number) {
+    const fields = { runId, stage, tool, outcome, status, elapsedMs: Math.round(performance.now() - started) };
+    if (outcome === 'prepared' || outcome === 'handled_error') log.debug(fields, 'MCP request');
+    else log.warn(fields, 'MCP request');
+  }
+  return {
+    record,
+    dispatch(name: string) {
+      // A batch can have several concurrent handlers. Avoid attributing its abort to one tool.
+      calls++;
+      tool = calls > 1 ? 'batch' : coreNames.has(name) ? name : 'unknown';
+      stage = calls > 1 ? 'batch' : 'dispatch';
+    },
+    encoding() { if (calls === 1) stage = 'encoding'; },
+    prepared() { if (calls === 1) stage = 'result'; },
+  };
+}
+
+function toolResponse(name: string, result: ToolResult<unknown>) {
+  const text = encodeMcpToolResult(name, result);
+  const images = (result.ok && result.mcpContent) || [];
+  return {
+    content: [{ type: 'text' as const, text }, ...images],
+    structuredContent: JSON.parse(text) as Record<string, unknown>,
+    isError: !result.ok,
+  };
+}
+
 /** Build the MCP server exposing exactly the tools this run's agent may call — core tools plus this workspace's own plugin tools (VS-334). */
-export function createMcpServer(ctx: ToolCtx, version: string): Server {
+export function createMcpServer(ctx: ToolCtx, version: string, trace = requestTrace(ctx.claims.runId)): Server {
   const defs = toolListFor(ctx.claims.agentKind, ctx.ws, ctx.claims.firstTurn, ctx.claims.agentId);
   const server = new Server({ name: MCP_SERVER_NAME, version }, { capabilities: { tools: {} } });
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: defs.map((d) => ({ name: d.name, description: d.description, inputSchema: d.inputSchema })),
   }));
   server.setRequestHandler(CallToolRequestSchema, async (req) => {
-    const result = await runTool(req.params.name, ctx, req.params.arguments ?? {});
-    // `mcpContent` (set only by `weave_inbox` today, VS-133) carries real image bytes the model can see —
-    // appended after the JSON summary, never in place of it, so the agent still gets the structured
-    // data even when a tool that has no images to report leaves it unset.
-    const images = (result.ok && result.mcpContent) || [];
-    const text = encodeMcpToolResult(req.params.name, result);
-    return {
-      content: [{ type: 'text' as const, text }, ...images],
-      structuredContent: JSON.parse(text) as Record<string, unknown>,
-      isError: !result.ok,
-    };
+    const { name } = req.params;
+    trace.dispatch(name);
+    const result = await runTool(name, ctx, req.params.arguments ?? {});
+    trace.encoding();
+    let response;
+    try {
+      response = toolResponse(name, result);
+      if (!result.ok) trace.record('handled_error');
+    } catch {
+      // Dispatch may already have committed a write. Never invoke it again.
+      trace.record('encoding_error');
+      response = toolResponse(name, {
+        ok: false,
+        error: { code: 'internal', retryable: false, message: 'Cannot encode tool result. Effects may have occurred. Check before retrying.' },
+      });
+    }
+    trace.prepared();
+    return response;
   });
   return server;
 }
@@ -72,13 +114,24 @@ export function mcpRoutes(deps: AppDeps): Hono<AppEnv> {
     if (!ws) throw new OcError('not_found', `workspace ${claims.workspaceId} is not loaded`);
 
     const toolCtx: ToolCtx = { ws, claims, actor: c.get('actor'), incidents: deps.incidents, workspaces: deps.workspaces };
-    const server = createMcpServer(toolCtx, deps.version);
+    const trace = requestTrace(claims.runId);
+    const server = createMcpServer(toolCtx, deps.version, trace);
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+    const { signal } = c.req.raw;
+    const aborted = () => trace.record('aborted');
+    if (signal.aborted) aborted();
+    else signal.addEventListener('abort', aborted, { once: true });
     try {
       await server.connect(transport);
-      return await transport.handleRequest(c.req.raw);
+      const response = await transport.handleRequest(c.req.raw);
+      trace.record(response.ok ? 'prepared' : 'http_rejected', response.status);
+      return response;
+    } catch {
+      trace.record('transport_error');
+      throw new OcError('internal', 'MCP transport failed. Check for effects before retrying.');
     } finally {
-      void server.close().catch((e: unknown) => log.warn({ err: e, runId: claims.runId }, 'mcp server close failed'));
+      signal.removeEventListener('abort', aborted);
+      void server.close().catch(() => trace.record('close_error'));
     }
   });
   return app;

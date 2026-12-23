@@ -787,6 +787,33 @@ flight: a ticket that started while it was off is never asked for an artifact, a
 while it was on keeps the requirement even if the policy is turned off. `task`, `scout`, `question`
 and `operational` tickets are never affected.
 
+### A Weave tool returns plain text or loses its response
+
+For an uncertain send, **check the originating thread's outbound history and
+channel delivery state before considering a resend**. A missing reply or a
+successful second attempt cannot establish what the first attempt did.
+If delivery remains unclear, flag the uncertainty for review and avoid replay.
+
+Compare the client timestamp and sanitized HTTP or JSON-RPC code with daemon
+log records for the same `runId` and time window under `domain=http`,
+`component=mcp`. Use `tool`, `stage`, `elapsedMs` and HTTP `status` when present.
+Concurrent calls can overlap. Keep arguments, tokens, bodies and raw errors
+out of incident reports.
+
+| Outcome | Interpretation |
+| --- | --- |
+| `handled_error` (debug) | A handler or validation error was encoded as a Weave result. Check the structured error code. |
+| `encoding_error` | Dispatch returned but preparing the result failed. A non-retryable fallback warns that effects are possible. |
+| `http_rejected` | The SDK returned a non-success HTTP status. At stage `request` no tool dispatch was observed. |
+| `transport_error` or `close_error` | Transport handling threw or server cleanup failed. Cleanup can fail after a response is ready. |
+| `aborted` | The request signal fired at the recorded stage. Work may continue after disconnect. |
+| `prepared` (debug) | The SDK produced a successful HTTP response. Even HTTP 200 can contain a JSON-RPC error. |
+
+Stage `result` means a tool response was built. Stage `batch` groups multiple
+calls. Neither a prepared response nor a log gap proves client receipt.
+Authentication failures before route entry and connection loss after handoff
+can be outside this trace.
+
 ### Workers stall or pile up
 
 ```bash

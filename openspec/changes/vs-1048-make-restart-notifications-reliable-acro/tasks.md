@@ -11,4 +11,4 @@
 ## 3. Verify with mocks
 
 - [x] 3.1 Exercise unavailable MCP before submission and lost acknowledgement after commit through mocked calls. Assert one line and one summary in primary history, stable IDs and no extra channel sends across two workspaces and a later boot.
-- [ ] 3.2 Cover inconclusive checks and pending or failed external delivery without replay. Run focused tests, lint, type checks, strict OpenSpec validation and sequential capped project suites. Record each suite block separately.
+- [x] 3.2 Cover inconclusive checks and pending or failed external delivery without replay. Run focused tests, lint, type checks, strict OpenSpec validation and sequential capped project suites. Record each suite block separately.

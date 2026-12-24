@@ -44,7 +44,7 @@ export function ago(iso: string | null | undefined, now = Date.now()): string {
 }
 
 export function duration(ms: number | null | undefined): string {
-  if (ms == null) return '—';
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return '—';
   const s = Math.round(ms / 1000);
   if (s < 60) return `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}s`;
   const m = Math.floor(s / 60);

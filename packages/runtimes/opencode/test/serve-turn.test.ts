@@ -40,6 +40,12 @@ async function turn(o: Opts) {
 }
 
 describe('opencode serve turn', () => {
+  it('retains the SDK context rejection without charging a rejected step', async () => {
+    const { result } = await turn({ fixture: 'serve-overflow' });
+    expect(result.error).toMatchObject({ code: 'context_overflow', message: '1062682 > 1048576' });
+    expect(result.usage).toBeUndefined();
+  });
+
   it('runs a whole turn: partials, the tool call at its start, the result, and a clean ending', async () => {
     const { result, events, partials, requests } = await turn({ fixture: 'serve-turn-tool' });
     expect(result.error).toBeUndefined();

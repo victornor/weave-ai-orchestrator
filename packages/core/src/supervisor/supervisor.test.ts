@@ -58,6 +58,22 @@ describe('supervisor', () => {
   });
   afterEach(() => { supervisor.stop(); h.cleanup(); });
 
+  it('restores a claimed context handoff at boot without replacing its input or adding another retry', async () => {
+    const ticketId = seedTicket(h);
+    const agentId = h.addWorker(ticketId, { runtimeId: 'opencode' });
+    const first = newId();
+    const id = newId();
+    const service = createWakeService(h.ctx, h.deps);
+    const input = service.enqueue(agentId, { source: 'ticket_assigned', reason: 'original input' });
+    const base = { workspaceId: h.workspaceId, agentId, ticketId, runtimeId: 'opencode', cwd: h.root, createdAt: nowIso(), wakeupIdsJson: [input.id] };
+    h.db.insert('runs', { ...base, id: first, status: 'failed', turnEpoch: 1, errorCode: 'context_overflow' });
+    h.db.insert('runs', { ...base, id, status: 'running', turnEpoch: 2, retryOfRunId: first });
+    h.db.update('wakeups', input.id, { status: 'claimed', runId: id });
+    await supervisor.tick();
+    expect(service.listForAgent(agentId, ['queued'])).toMatchObject([{ id: input.id, reason: 'original input', runId: null }]);
+    expect(wake.calls.some(c => (c.input as { source: string }).source === 'retry')).toBe(false);
+  });
+
   it('marks runs from a dead process as interrupted and re-queues them once', async () => {
     const runId = newId();
     h.db.insert('runs', {

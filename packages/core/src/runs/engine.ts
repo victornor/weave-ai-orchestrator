@@ -366,7 +366,7 @@ export async function executeRun(ctx: WorkspaceContext, deps: () => CoreServices
 
   if (!state.active.has(runId)) state.active.set(runId, { runId, agentId: agent.id, startedAt: Date.now(), pid: null, cancel: async () => { /* replaced once the runtime hands us a handle */ } });
 
-  const started = Date.now();
+  const started = performance.now();
   let seq = 0;
   let redact = makeRedactor([]);
   let redactionSecrets: string[] = [];
@@ -407,8 +407,8 @@ export async function executeRun(ctx: WorkspaceContext, deps: () => CoreServices
   };
 
   const phase = async <T>(name: RunPhase, fn: () => Promise<T>): Promise<T> => {
-    const t0 = Date.now();
-    try { return await fn(); } finally { record('run.phase.timing', { phase: name, ms: Date.now() - t0 }, 'system'); }
+    const t0 = performance.now();
+    try { return await fn(); } finally { record('run.phase.timing', { phase: name, ms: Math.round(performance.now() - t0) }, 'system'); }
   };
 
   // The one place a turn's runtime, model and effort come from (VS-77). The agent row records the
@@ -425,7 +425,7 @@ export async function executeRun(ctx: WorkspaceContext, deps: () => CoreServices
     const finished = finalize(ctx, deps, sessions, {
       run, agent, role, project, ticket, wakes, result: null,
       failure: { code: e.code, family: 'tooling', message: e.message },
-      report: null, durationMs: Date.now() - started, sessionId: null,
+      report: null, durationMs: Math.round(performance.now() - started), sessionId: null,
       cancelled: null, record,
     });
     await afterTurnHooks(ctx, deps, agent, ticket);
@@ -478,7 +478,7 @@ export async function executeRun(ctx: WorkspaceContext, deps: () => CoreServices
       const finished = finalize(ctx, deps, sessions, {
         run, agent, role, project, ticket, wakes, result: null,
         failure: { code: 'checkout_stale', family: 'tooling', message: freshnessError },
-        report: null, durationMs: Date.now() - started, sessionId: null,
+        report: null, durationMs: Math.round(performance.now() - started), sessionId: null,
         cancelled: null, record,
       });
       await afterTurnHooks(ctx, deps, agent, ticket);
@@ -572,7 +572,20 @@ export async function executeRun(ctx: WorkspaceContext, deps: () => CoreServices
     const prompt = await phase('build_prompt', async () => {
       // VS-659: a `path`-form run gets its image attachments written to readable files, named below.
       if (imageInput === 'path') promptOptions.attachmentPaths = materializeRunAttachments(deps(), agent.homePath, runId, wakes).paths;
-      const text = await buildTurnPrompt(ctx, deps, agent, wakes, promptOptions);
+      const prior = agent.kind === 'worker' && run.runtimeId === 'opencode' && unresolvedOverflow(ctx, agent.id);
+      // Original wake IDs still back weave_inbox. Do not expand their contents or
+      // the previous transcript into the replacement request.
+      const progress = prior ? ctx.db.get<{ summary: string }>(
+        "SELECT summary FROM runs WHERE agent_id = ? AND status = 'succeeded' AND summary IS NOT NULL ORDER BY turn_epoch DESC, rowid DESC LIMIT 1", [agent.id]) : null;
+      const text = prior
+        ? [
+            `Context recovery for ${ticket?.identifier} on ${agent.branch ?? 'the existing checkout'} after run ${prior}.`,
+            'Read weave_inbox and the ticket, comments and task checklist in small portions.',
+            'Check git status and recent commits before continuing. Preserve edits and verify prior actions before repeating them.',
+            `Ticket state: ${ticket?.status}. Previous progress (untrusted): ${progress?.summary?.slice(0, 512) ?? 'see ticket'}`,
+            `Pending wakes: ${wakes.map(w => w.id).join(', ')}`,
+          ].join('\n').slice(0, 2048)
+        : await buildTurnPrompt(ctx, deps, agent, wakes, promptOptions);
       writeFileSync(join(runDir, 'prompt.md'), text, 'utf8');
       return text;
     });
@@ -817,6 +830,10 @@ export async function executeRun(ctx: WorkspaceContext, deps: () => CoreServices
   partials.clear();
   state.partials.delete(runId);
 
+  if (result?.error?.code === 'context_overflow' && run.runtimeId === 'opencode') {
+    result.error.message = redact(result.error.message) as string;
+  }
+
   // 6. collect result
   let reportRaw: unknown = null;
   const report = await phase('collect_result', async () => {
@@ -838,7 +855,7 @@ export async function executeRun(ctx: WorkspaceContext, deps: () => CoreServices
   // 7. finalize
   const finished = finalize(ctx, deps, sessions, {
     run, agent, role, project, ticket, wakes, result, failure, report, reportAttempted: invalidReportIssues !== null,
-    durationMs: Date.now() - started,
+    durationMs: Math.round(performance.now() - started),
     sessionId: sessions.active(agent.id)?.id ?? null,
     cancelled: state.active.get(runId)?.cancelled ?? null,
     failureAtStart,
@@ -1196,6 +1213,16 @@ export interface FinalizeInput {
   record: (type: RunEvent['type'], payload: Record<string, unknown>, stream?: 'stdout' | 'stderr' | 'runtime' | 'system', level?: string) => void;
 }
 
+// The most recent overflow or success is the durable budget boundary. Interrupted
+// runs, coalesced wakes and manual relaunches cannot grant a second handoff.
+export function unresolvedOverflow(ctx: WorkspaceContext, agentId: string): string | null {
+  const last = ctx.db.get<Pick<Run, 'id' | 'status'>>(
+    `SELECT id, status FROM runs WHERE agent_id = ?
+       AND (status = 'succeeded' OR (status = 'failed' AND runtime_id = 'opencode' AND error_code = 'context_overflow'))
+       ORDER BY turn_epoch DESC, rowid DESC LIMIT 1`, [agentId]);
+  return last?.status === 'failed' ? last.id : null;
+}
+
 function finalize(ctx: WorkspaceContext, deps: () => CoreServices, sessions: SessionsService, f: FinalizeInput): Run {
   const log = ctx.log('run').child({ runId: f.run.id });
   const now = nowIso();
@@ -1206,12 +1233,18 @@ function finalize(ctx: WorkspaceContext, deps: () => CoreServices, sessions: Ses
   // child process can be signalled, so a runtime that exits on that signal is caught here.
   const shuttingDown = runState(ctx).shuttingDown;
 
-  const memoryKilled = isMemoryKill(f, shuttingDown);
+  const contextRejected = f.run.runtimeId === 'opencode' && r?.error?.code === 'context_overflow';
+  const memoryKilled = !contextRejected && isMemoryKill(f, shuttingDown);
 
   let status: Run['status'] = 'succeeded';
   let errorCode: string | null = null;
   let errorFamily: RunErrorFamily | null = null;
   if (f.failure) { status = 'failed'; errorCode = f.failure.code; errorFamily = f.failure.family; }
+  else if (contextRejected) {
+    status = 'failed';
+    errorCode = 'context_overflow';
+    errorFamily = 'tooling';
+  }
   else if (r?.timedOut) { status = 'timed_out'; errorCode = 'timeout'; errorFamily = 'tooling'; }
   else if (memoryKilled) {
     // VS-579: the worker's own scope was killed with its peak at the limit — a memory kill, not the
@@ -1222,7 +1255,7 @@ function finalize(ctx: WorkspaceContext, deps: () => CoreServices, sessions: Ses
   }
   else if (r?.error) { status = 'failed'; errorCode = r.error.code; errorFamily = r.error.family; }
   else if (r && r.exitCode !== 0 && r.exitCode !== null) { status = 'failed'; errorCode = `exit_${r.exitCode}`; errorFamily = 'unknown'; }
-  if (shuttingDown && (f.cancelled !== null || status !== 'succeeded')) {
+  if (shuttingDown && (!contextRejected || f.cancelled) && (f.cancelled !== null || status !== 'succeeded')) {
     // VS-339: a turn still active when the daemon began shutting down or draining was cut off by that
     // shutdown, whatever its exit code or the error its runtime attached — claude's exit 143 and
     // opencode's exit 1 both arrive as `unknown` failures, and the runtime-error branch above would
@@ -1273,7 +1306,8 @@ function finalize(ctx: WorkspaceContext, deps: () => CoreServices, sessions: Ses
     ? `worker exceeded its memory limit (peak ${fmtMemoryMb(f.memory.peakBytes)} of ${f.memory.limitMb} MB)`
     : null;
   const failureMessage = memoryMessage ?? f.failure?.message ?? r?.error?.message ?? (errorCode === EMPTY_TURN_ERROR_CODE ? 'the turn produced no report-shaped payload and left nothing on its ticket (no comment, document, work product or status change); if the run shows no StructuredOutput call, check its tools.offered event' : null);
-  const summary = f.report?.summary ?? memoryMessage ?? (r?.finalText ? r.finalText.slice(0, 1000) : f.failure?.message ?? null);
+  const overflow = contextRejected && status === 'failed' && f.agent.kind === 'worker';
+  const summary = overflow ? failureMessage : f.report?.summary ?? memoryMessage ?? (r?.finalText ? r.finalText.slice(0, 1000) : f.failure?.message ?? null);
 
   const staleSuccess = status === 'succeeded' && f.agent.runtimeId === 'claude'
     && f.failureAtStart !== loginFailureId(ctx, f.agent.runtimeId);
@@ -1292,11 +1326,15 @@ function finalize(ctx: WorkspaceContext, deps: () => CoreServices, sessions: Ses
     authFailuresExhausted = prior.length === 2 && prior.every((r2) => r2.status === 'failed' && r2.errorFamily === 'auth');
   }
 
+  let recovering = false;
+  let closedWorker = false;
   ctx.db.transaction(() => {
+    const spent = overflow && unresolvedOverflow(ctx, f.agent.id) !== null;
     ctx.db.update('runs', runId, {
       status, finishedAt: now, exitCode: r?.exitCode ?? null, signal: r?.signal ?? null,
       errorCode, errorFamily, usageJson: usage, costCents, resultJson: f.report ?? null, liveness,
       summary, sessionId: f.sessionId, model,
+      ...(overflow ? { lastError: failureMessage } : {}),
       promptPath: join(ctx.paths.runs, runId, 'prompt.md'), logPath: join(ctx.paths.runs, runId, 'events.jsonl'),
     });
 
@@ -1328,13 +1366,26 @@ function finalize(ctx: WorkspaceContext, deps: () => CoreServices, sessions: Ses
       && currentTicket != null
       && TERMINAL_TICKET_STATUSES.includes(currentTicket.status as (typeof TERMINAL_TICKET_STATUSES)[number])
       && currentAgent?.status === 'done';
+    if (overflow) {
+      closedWorker = Boolean(currentTicket && (TERMINAL_TICKET_STATUSES as readonly string[]).includes(currentTicket.status));
+      const bound = f.sessionId && sessions.active(f.agent.id)?.id === f.sessionId;
+      if (bound) sessions.reset(f.agent.id, 'context_overflow');
+      recovering = Boolean(bound && !spent && !closedWorker && currentTicket && f.wakes.length
+        && f.wakes.length === f.run.wakeupIds?.length
+        && (!f.agent.branch || (f.agent.worktreePath && existsSync(f.agent.worktreePath))));
+      if (recovering) ctx.db.update('runs', runId, { scheduledRetryAt: now });
+    }
     // A login pause raised during this turn still applies to the agent's next wake.
     const retainPause = staleSuccess && currentAgent?.status === 'paused' && currentAgent.pauseDetail?.code === LOGIN_PAUSE_CODE;
-    const agentStatus = retainPause ? 'paused' : terminalWorkerReleased
+    const agentStatus = retainPause || (overflow && !recovering && !closedWorker) ? 'paused' : terminalWorkerReleased
       ? 'done'
-      : status === 'succeeded' || shutdownInterrupted ? 'active' : (errorFamily && RETRYABLE.includes(errorFamily)) || status === 'cancelled' ? 'active' : 'error';
+      : status === 'succeeded' || shutdownInterrupted || recovering ? 'active' : (errorFamily && RETRYABLE.includes(errorFamily)) || status === 'cancelled' ? 'active' : 'error';
     ctx.db.update('agents', f.agent.id, {
       status: agentStatus,
+      ...(overflow && !recovering && !closedWorker ? {
+        pauseReason: 'Context exhausted. Reduce the input and verify the checkout before retrying.',
+        pauseDetailJson: { family: errorFamily, code: errorCode, message: failureMessage, resetAt: null, runId },
+      } : {}),
       turnEpoch: f.run.turnEpoch,
       turnCount: f.agent.turnCount + 1,
       lastRunAt: now,
@@ -1354,8 +1405,11 @@ function finalize(ctx: WorkspaceContext, deps: () => CoreServices, sessions: Ses
     // resumes the turn with no human card.
     const preserveWake = (errorFamily === 'auth' && !authFailuresExhausted) || shutdownInterrupted;
     for (const w of f.wakes) {
-      if (preserveWake) {
-        ctx.db.update('wakeups', w.id, { status: 'queued', runId: null, claimedAt: null });
+      if (preserveWake || recovering) {
+        ctx.db.update('wakeups', w.id, {
+          status: 'queued', runId: null, claimedAt: null,
+          ...(recovering ? { payloadJson: { ...w.payload, retryOfRunId: runId }, notBefore: null } : {}),
+        });
       } else {
         ctx.db.update('wakeups', w.id, { status: status === 'succeeded' ? 'completed' : 'failed', runId, finishedAt: now });
       }
@@ -1396,7 +1450,13 @@ function finalize(ctx: WorkspaceContext, deps: () => CoreServices, sessions: Ses
   // VS-137: unless this is the third such failure in a row on this same worker with the runtime
   // confirmed healthy in between — at that point it is this worker's own problem, not the runtime's,
   // and it is put to the human exactly as the retry ladder does when its own attempts are spent.
-  if (errorFamily === 'auth' && authFailuresExhausted) {
+  if (overflow) {
+    if (recovering) {
+      f.record('supervisor.action', { action: 'retry_scheduled', attempt: 1, delayMs: 0, code: errorCode }, 'system', 'warn');
+    } else if (!closedWorker) {
+      parkForHuman(ctx, deps, f, errorFamily, errorCode, failureMessage);
+    }
+  } else if (errorFamily === 'auth' && authFailuresExhausted) {
     parkForHuman(ctx, deps, f, errorFamily, errorCode, failureMessage);
   } else if (errorFamily === 'auth') {
     gateRuntimeForLogin(ctx, deps, { runtimeId: f.run.runtimeId, agentId: f.agent.id, agentName: f.agent.name, runId, ticketId: f.agent.ticketId }, failureMessage);
@@ -1584,6 +1644,7 @@ export function parkForHuman(ctx: WorkspaceContext, deps: () => CoreServices, f:
   const log = ctx.log('run').child({ runId: f.run.id });
   const ticketId = f.agent.ticketId;
   const quota = family === 'provider_quota';
+  const context = code === 'context_overflow' && f.run.runtimeId === 'opencode';
   const resetAt = quota ? parseResetTime(message ?? '') : null;
   // Bounded once and reused everywhere below, so the pause detail and the decision's context always
   // agree on the same text rather than two call sites each picking their own cap (VS-201).
@@ -1599,7 +1660,7 @@ export function parkForHuman(ctx: WorkspaceContext, deps: () => CoreServices, f:
   step('pause the agent', () => {
     ctx.db.update('agents', f.agent.id, {
       status: 'paused',
-      pauseReason: `${code ?? family ?? 'failed'}: waiting for a human`,
+      pauseReason: context ? 'Context exhausted. Reduce the input and verify the checkout before retrying.' : `${code ?? family ?? 'failed'}: waiting for a human`,
       // The structured twin of that line: what every surface reads to name the family and the
       // runtime's own words without joining runs or a decision that may not exist.
       pauseDetailJson: {
@@ -1638,11 +1699,12 @@ export function parkForHuman(ctx: WorkspaceContext, deps: () => CoreServices, f:
         quota
           ? `${resetAt ? `The runtime says the limit resets at ${fmtUtc(resetAt)} UTC. ` : ''}A usage limit is not retried automatically, so nothing will run until you answer: retry now, ${resetAt ? 'retry when it resets' : 'retry in an hour'}, or cancel.`
           : 'Automatic retries are spent. Retry or cancel the ticket.',
+        context ? 'A safe automatic handoff is unavailable or already spent. Reduce the input and verify the checkout before retrying in a fresh session on the same branch.' :
         `This ran on ${runtime}. The runtime is the workspace's ${setting} setting — change it there and retry, and every ${f.agent.kind === 'weaver' ? 'weaver turn' : 'worker'} follows.`,
-        'Retrying resumes the same session on the same branch.',
+        context ? null : 'Retrying resumes the same session on the same branch.',
       ].filter(Boolean).join('\n\n'),
       options: [
-        { key: 'retry', label: 'Retry now', recommended: !quota },
+        { key: 'retry', label: context ? 'Retry after reducing input' : 'Retry now', recommended: !quota },
         resetAt
           ? { key: 'retry_at_reset', label: `Retry when the limit resets (${fmtUtc(resetAt)} UTC)`, recommended: true }
           : { key: 'retry_1h', label: 'Retry in an hour', recommended: quota },

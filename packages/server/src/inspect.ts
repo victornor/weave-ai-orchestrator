@@ -56,7 +56,7 @@ const safe = <T>(fn: () => T): T | null => { try { return fn(); } catch { return
  *
  * Ids are ULIDs from one space, so the kinds cannot be told apart by shape: each lookup is tried in
  * turn and the first hit wins. A ticket or worker resolves to its newest run — `runs.list` orders by
- * creation descending, so that is the running one whenever one is running.
+ * turn epoch for a worker, even when the host clock moves backwards.
  */
 export function resolveRunRef(svc: CoreServices, ref: string): ResolvedRef {
   const ticket = safe(() => svc.tickets.get(ref));
@@ -121,7 +121,8 @@ export function derivePhase(run: Run, timings: readonly RunEvent[]): PhaseView {
   for (const ev of timings) {
     const payload = (ev.payload ?? {}) as Record<string, unknown>;
     const phase = typeof payload['phase'] === 'string' ? payload['phase'] : null;
-    if (phase) completed.push({ phase, durationMs: num(payload, 'ms', 'durationMs', 'duration_ms') });
+    const ms = num(payload, 'ms', 'durationMs', 'duration_ms');
+    if (phase) completed.push({ phase, durationMs: ms !== null && ms >= 0 ? ms : null });
   }
 
   const active = run.status === 'running' || run.status === 'queued';

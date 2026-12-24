@@ -1,9 +1,10 @@
+import { EventBus } from '../events.js';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { newId, nowIso } from '@weave-ai/db';
+import { newId, nowIso, openDb } from '@weave-ai/db';
 import { FakeRuntime, type RuntimeEvent, type TurnHandle, type TurnInput, type TurnSink, type TurnResult } from '@weave-ai/runtime-sdk';
 import { ProviderProfileSchema, RECORDED_RUN_PHASES, RUN_PHASES, AC_ENV, type Agent, type Decision, type McpServer, type Run, type Wakeup } from '@weave-ai/shared';
 import { makeHarness, type TestHarness } from '../testing/context.js';
@@ -868,6 +869,90 @@ describe('run engine', () => {
       expect(run.errorFamily).toBe('tooling');
       expect(run.errorCode).toBe('runtime_unreachable');
       expect(runtime.inputs).toHaveLength(0);
+    });
+  });
+
+  describe('OpenCode context recovery', () => {
+    function start() {
+      h.ctx.registries.runtimes.set('opencode', runtime);
+      h.ctx.config.models.workers = { runtime: 'opencode', model: 'mock/model' };
+      const worktreePath = join(h.root, 'checkout');
+      mkdirSync(worktreePath);
+      writeFileSync(join(worktreePath, 'dirty'), 'pending edits');
+      const id = h.addWorker(seedTicket(h), { runtimeId: 'opencode', worktreePath, branch: 'ac/test' });
+      h.services.wake!.enqueue(id, { source: 'ticket_assigned', reason: 'TST-1', payload: { note: 'pending input' } });
+      return id;
+    }
+
+    const simulateLimit = (tokens: number) => (): Partial<TurnResult> => tokens > 1048576
+      ? { timedOut: true, exitCode: 1, error: { code: 'context_overflow', family: 'tooling', message: `${tokens} > 1048576` } }
+      : IDLE_OTHER;
+
+    it('reopens the database, claims one fresh handoff and parks on another rejection despite reversed timestamps', async () => {
+      const id = start();
+      runtime.queue.push(simulateLimit(1056619), simulateLimit(1062682));
+      const first = await runOnce(id);
+      expect(first).toMatchObject({ status: 'failed', errorCode: 'context_overflow' });
+      h.db.update('runs', first.id, { createdAt: '2099-01-01T00:00:00Z' });
+      await dispatcher.stop();
+      h.db.close();
+      h.db = openDb(join(h.ctx.paths.state, 'db.sqlite'));
+      h.ctx = { ...h.ctx, db: h.db, events: new EventBus(h.db, h.workspaceId) };
+      try {
+        h.services.runs = createRunsService(h.ctx, h.deps);
+        h.services.wake = createWakeService(h.ctx, h.deps);
+        dispatcher = createDispatcher(h.ctx, h.deps);
+        h.services.dispatcher = dispatcher;
+        h.services.decisions = createDecisionsService(h.ctx, h.deps);
+        h.services.tickets = createTicketsService(h.ctx, h.deps);
+        h.services.wake.enqueue(id, { source: 'system', reason: 'relaunch' });
+        const second = await runOnce(id);
+        expect(second).toMatchObject({ status: 'failed', errorCode: 'context_overflow', retryOfRunId: first.id, summary: '1062682 > 1048576' });
+        expect(second.sessionId).not.toBe(first.sessionId);
+        expect(runtime.inputs[1]!.session.ref).toBeNull();
+        expect(runtime.inputs[1]!.prompt).toContain(first.id);
+        expect(runtime.inputs[1]!.prompt.length).toBeLessThanOrEqual(2048);
+        expect(h.db.get<Wakeup>('SELECT * FROM wakeups WHERE id = ?', [first.wakeupIds![0]!])?.payload).toMatchObject({ note: 'pending input' });
+        expect(readFileSync(join(h.root, 'checkout', 'dirty'), 'utf8')).toBe('pending edits');
+        expect(h.services.runs.list({ agentId: id, limit: 1 }).items[0]?.id).toBe(second.id);
+        expect(h.db.get<Agent>('SELECT * FROM agents WHERE id = ?', [id])).toMatchObject({
+          status: 'paused', pauseDetail: { code: 'context_overflow', runId: second.id },
+        });
+        expect(h.services.decisions.list({ status: ['open'] }).find(d => d.kind === 'retry_approval')?.context).toContain('Reduce the input');
+        expect(h.db.all("SELECT * FROM wakeups WHERE agent_id = ? AND status = 'queued'", [id])).toHaveLength(0);
+        await dispatcher.tick();
+        await dispatcher.drain();
+        expect(runtime.inputs).toHaveLength(2);
+      } finally { h.db.close(); }
+    });
+
+    it('resumes the replacement session after success and grants a new episode its own budget', async () => {
+      const id = start();
+      runtime.queue.push(simulateLimit(1056619), simulateLimit(100), simulateLimit(1056619));
+      await runOnce(id);
+      const replacement = await runOnce(id);
+      expect(replacement.status).toBe('succeeded');
+      h.services.wake!.enqueue(id, { source: 'system', reason: 'continue' });
+      const third = await runOnce(id);
+      expect(runtime.inputs[2]!.session.ref).toEqual({ sessionId: `fake-${replacement.id}` });
+      expect(third.scheduledRetryAt).toBeTruthy();
+    });
+
+    it('parks without a replacement if the checkout disappeared during the failed turn', async () => {
+      const id = start();
+      runtime.queue.push(() => {
+        rmSync(join(h.root, 'checkout'), { recursive: true });
+        return simulateLimit(1056619)();
+      });
+      const run = await runOnce(id);
+      expect(run.scheduledRetryAt).toBeNull();
+      expect(h.db.get<Agent>('SELECT * FROM agents WHERE id = ?', [id])?.pauseReason).toContain('verify the checkout');
+    });
+
+    it('leaves a plain timeout alone', async () => {
+      const id = start();
+      runtime.queue.push({ timedOut: true, exitCode: 1 });
+      expect(await runOnce(id)).toMatchObject({ status: 'timed_out', errorCode: 'timeout', scheduledRetryAt: null });
     });
   });
 

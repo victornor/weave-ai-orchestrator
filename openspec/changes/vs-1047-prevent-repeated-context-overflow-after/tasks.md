@@ -12,4 +12,4 @@
 ## 3. Failure reporting and verification
 
 - [x] 3.1 Align worker lookup and failure events by execution order and guard elapsed time. Test reversed timestamps, latest failure detail and ordinary timeout reporting.
-- [ ] 3.2 Run focused adapter, recovery and worker route tests, lint, sequential capped core/server and UI suites and strict OpenSpec validation.
+- [x] 3.2 Run focused adapter, recovery and worker route tests, lint, sequential capped core/server and UI suites and strict OpenSpec validation.

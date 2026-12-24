@@ -904,7 +904,8 @@ export interface ThreadsService {
    *
    * `replyToMessageId` (VS-449) is honoured exactly when present — `null` means no target. When it is omitted, `defaultReplyToMessageIds` are the turn's waking human messages: the reply is linked to each one that exists in this thread and that no earlier reply of the same `runId` has linked. `replyToMessageId` ends up the newest of them, so `replyToExcerpt` quotes it.
    */
-  outbound(actor: Actor, threadId: string, body: string, opts?: { parts?: unknown[]; runId?: string | null; replyToMessageId?: string | null; defaultReplyToMessageIds?: string[]; employeeProposal?: S.EmployeeTicketProposal; asDocuments?: boolean; attachments?: Array<{ filename: string; mediaType: string; bytes: Buffer }> }): Promise<S.ThreadMessage>;
+  restartSummary(actor: Actor, threadId: string, bootAt: string): S.ThreadMessage | null;
+  outbound(actor: Actor, threadId: string, body: string, opts?: { restartBootAt?: string; parts?: unknown[]; runId?: string | null; replyToMessageId?: string | null; defaultReplyToMessageIds?: string[]; employeeProposal?: S.EmployeeTicketProposal; asDocuments?: boolean; attachments?: Array<{ filename: string; mediaType: string; bytes: Buffer }> }): Promise<S.ThreadMessage>;
   /** VS-596: true when this run has already written an outbound message to the thread — the engine's guard against posting a session's final text twice. */
   hasOutboundForRun(threadId: string, runId: string): boolean;
   /**
@@ -925,7 +926,7 @@ export interface ThreadsService {
   /** A bounded window of messages centered on `messageId` (itself included), oldest-first — for jumping to a message outside the currently loaded page without a new pagination direction on `messages()`. `not_found` if the message does not exist in this thread (VS-320). */
   around(threadId: string, messageId: string, opts?: { before?: number; after?: number }): S.ThreadMessage[];
   primaryThread(): S.ChannelThread | null;
-  notifyHuman(actor: Actor, message: { text: string; parts?: unknown[]; attachments?: Array<{ filename: string; mediaType: string; bytes: Buffer }> }): Promise<void>;   // primary thread + web
+  notifyHuman(actor: Actor, message: { text: string; parts?: unknown[]; attachments?: Array<{ filename: string; mediaType: string; bytes: Buffer }> }): Promise<S.ThreadMessage>;   // primary thread + web
 }
 
 // ---------- auth ----------

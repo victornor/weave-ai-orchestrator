@@ -43,7 +43,7 @@ function workspace(id: string): Workspace {
     id,
     ctx: { workspaceId: id, db, config: { defaults: { maxConcurrentRuns: 6 } } },
     services: {
-      threads: { notifyHuman: async (_a: unknown, m: { text: string }) => { ws.sent.push({ text: m.text }); } },
+      threads: { notifyHuman: async (_a: unknown, m: { text: string }) => { ws.sent.push({ text: m.text }); return { id: ws.id + '-line', threadId: ws.id }; } },
       workers: { ensureConductor: async () => ({ id: `${id}-weaver` }) },
       wake: {
         enqueue: (agentId: string, input: { source: string; reason: string; payload: RestartNotice; idempotencyKey?: string }) => {
@@ -312,6 +312,7 @@ describe('the chat line and the wake (VS-339)', () => {
       expect(ws.sent).toHaveLength(1);
       expect(ws.woken).toHaveLength(1);
       expect(ws.woken[0]!.source).toBe('system');
+      expect(ws.woken[0]!.payload).toMatchObject({ noticeThreadId: ws.id, noticeMessageId: ws.id + '-line' });
       expect(ws.woken[0]!.reason).toMatch(/^The daemon restarted and is back up at /);
     }
     expect(a.sent[0]!.text).toMatch(/^Back up at \d\d:\d\d after a restart\. 1 turn is resuming\.$/);

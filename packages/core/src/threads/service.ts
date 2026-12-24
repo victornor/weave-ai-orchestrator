@@ -22,6 +22,8 @@ const AROUND_MAX = 250;
 const SEARCH_DEFAULT_LIMIT = 50;
 const SEARCH_MAX_LIMIT = 200;
 
+const restartKey = (bootAt: string): string => `daemon.restart-summary:${bootAt}`;
+
 interface ThreadRow extends ChannelThread { isPrimary: boolean; channelKind?: string }
 
 /** Channels that reach a human directly; anything else is delivered by the server's channel manager. */
@@ -433,6 +435,19 @@ export function createThreadsService(ctx: WorkspaceContext, deps: () => CoreServ
       return result;
     },
 
+    restartSummary(actor, threadId, bootAt) {
+      const row = db.get<{ id: string }>(
+        'SELECT id FROM thread_messages WHERE thread_id = ? AND idempotency_key = ?',
+        [threadId, restartKey(bootAt)],
+      );
+      if (!row) return null;
+      const msg = service.message(threadId, row.id);
+      if (msg.direction !== 'outbound' || msg.authorKind !== actor.kind || msg.authorId !== actor.id) {
+        throw new OcError('conflict', 'Restart summary key conflict. Inspect primary thread history before taking action.');
+      }
+      return msg;
+    },
+
     async outbound(actor, threadId, body, opts = {}) {
       const t = get(threadId);
       const kind = kindOf(t.id);
@@ -442,7 +457,13 @@ export function createThreadsService(ctx: WorkspaceContext, deps: () => CoreServ
       const targetIds = resolveOutboundTargets(t.id, opts, opts.runId ?? null);
       const repliedTo = targetIds.length ? repliedToMessage(t.id, targetIds[targetIds.length - 1]!) : null;
       return tx(db, () => {
+        // Serialize the lookup with insertion, before any activity or channel events.
+        if (opts.restartBootAt) {
+          const existing = service.restartSummary(actor, threadId, opts.restartBootAt);
+          if (existing) return existing;
+        }
         const msg = insertMessage(t.id, 'outbound', actor, body, {
+          idempotencyKey: opts.restartBootAt ? restartKey(opts.restartBootAt) : null,
           ...opts,
           replyToMessageId: repliedTo?.id ?? null,
           replyToMessageIds: targetIds,
@@ -646,7 +667,7 @@ export function createThreadsService(ctx: WorkspaceContext, deps: () => CoreServ
     async notifyHuman(actor, message) {
       let thread = service.primaryThread();
       if (!thread) thread = service.bindOrGet('web', `web-${newId()}`, null, 'Web');
-      await service.outbound(actor, thread.id, message.text, {
+      return service.outbound(actor, thread.id, message.text, {
         ...(message.parts ? { parts: message.parts } : {}),
         ...(message.attachments ? { attachments: message.attachments } : {}),
       });

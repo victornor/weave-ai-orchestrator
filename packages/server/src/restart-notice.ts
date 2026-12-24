@@ -352,12 +352,12 @@ export async function announceRestart(deps: {
         interrupted,
         queuedForCapacity: queuedForCapacity(interrupted, capacityLimitsFor(w, interrupted)),
       };
-      await w.services.threads.notifyHuman({ kind: 'system', id: null }, { text: restartNoticeText(notice) });
+      const line = await w.services.threads.notifyHuman({ kind: 'system', id: null }, { text: restartNoticeText(notice) });
       const weaver = await w.services.workers.ensureConductor();
       w.services.wake.enqueue(weaver.id, {
         source: 'system',
         reason: restartNoticeReason(notice),
-        payload: { ...notice },
+        payload: { ...notice, noticeThreadId: line.threadId, noticeMessageId: line.id },
         idempotencyKey: `daemon.restarted:${observation.bootAt}`,
         requestedBy: { kind: 'system', id: null },
       });

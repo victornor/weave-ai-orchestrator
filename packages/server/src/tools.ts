@@ -1183,6 +1183,35 @@ export const TOOLS: ToolDef[] = [
     },
   },
   {
+    name: 'weave_restart_summary', scope: 'weaver',
+    input: z.object({
+      bootAt: z.string().min(1), operation: z.enum(['check', 'submit']), body: z.string().trim().min(1).optional(),
+    }).strict(),
+    description: 'For a daemon.restarted wake, check by bootAt first. Submit the paragraph only if absent. After interruption check again. Stored confirms thread history only. Inspect channel status separately. Never resend via weave_human_send.',
+    handler: async (ctx, i) => {
+      if ((i.operation === 'submit') !== (i.body !== undefined)) {
+        throw new OcError('validation', 'Supply body only and always for submit.');
+      }
+      const { runId, agentId } = ctx.claims;
+      const { runs, wake, threads } = svc(ctx);
+      const ids = new Set(runs.get(runId).wakeupIds);
+      const claimed = wake.listForAgent(agentId, ['claimed']).filter(w => ids.has(w.id) && w.runId === runId);
+      const payload = flattenWakes(claimed).find(w => w.source === 'system' && w.requestedByKind === 'system'
+        && w.payload.kind === 'daemon.restarted' && w.payload.bootAt === i.bootAt)?.payload;
+      const threadId = payload?.noticeThreadId;
+      const messageId = payload?.noticeMessageId;
+      const unavailable = new OcError('forbidden', 'Restart notice unverified. Inspect primary thread history for this boot. Do not resend.');
+      if (typeof threadId !== 'string' || typeof messageId !== 'string') throw unavailable;
+      const line = threads.message(threadId, messageId);
+      if (line.direction !== 'outbound' || line.authorKind !== 'system') throw unavailable;
+      const msg = i.operation === 'check'
+        ? threads.restartSummary(ctx.actor, threadId, i.bootAt)
+        : await threads.outbound(ctx.actor, threadId, i.body, { runId, restartBootAt: i.bootAt });
+      if (!msg) return { storage: 'absent', threadId };
+      return { storage: 'stored', threadId, messageId: msg.id, deliveryStatus: msg.deliveryStatus };
+    },
+  },
+  {
     name: 'weave_human_send', scope: 'weaver',
     input: z.object({
       threadId: z.string().optional(), body: z.string().min(1), replyToMessageId: z.string().nullable().optional(),

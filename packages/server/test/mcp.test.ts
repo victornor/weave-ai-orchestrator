@@ -42,6 +42,7 @@ describe('MCP endpoint', () => {
     expect(names).not.toContain('weave_role_hire');        // conductor only
     expect(names).not.toContain('weave_routine_create');
     expect(names).not.toContain('weave_human_send');
+    expect(names).not.toContain('weave_restart_summary');
     expect(names).not.toContain('weave_thread_message_get');
     expect(names).not.toContain('weave_decision_review');
     expect(names).not.toContain('weave_run_inspect');      // no worker reads another worker's transcript

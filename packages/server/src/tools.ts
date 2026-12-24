@@ -1220,7 +1220,7 @@ export const TOOLS: ToolDef[] = [
         z.object({ paths: z.array(z.string().min(1)).min(1), zipName: z.string().min(1).optional() }),
       ])).min(1).max(ATTACHMENT_MAX_PER_MESSAGE).optional(),
     }),
-    description: 'Send text to the human on the originating channel. This is the ONLY way your words reach them — plain assistant text is recorded as the run summary and never delivered. One decision per message; never batch unrelated asks. ' +
+    description: 'Send text to the human on the originating channel. Use weave_restart_summary for daemon.restarted paragraphs. For ordinary replies this is the ONLY way your words reach them — plain assistant text is recorded as the run summary and never delivered. One decision per message; never batch unrelated asks. ' +
       'A single logical reply goes in one call, including long markdown with fences or tables; do not split across several sends. ' +
       'Titled links go in body as `[label](https://url)` and render as compact buttons in chat. ' +
       'replyToMessageId marks this message as answering one specific earlier human message, shown in the chat as a compact quote. Omit it to default to the human messages that woke this turn — every one no earlier reply in the turn has already answered, so several messages that arrived batched are all linked (the quote shows the newest, with a "+N more" marker). Pass null explicitly to send with no target regardless (use this for anything unrelated to what woke the turn, e.g. relaying a landed ticket in the same turn as answering a question). An id naming no message of the thread, or one from another thread, is rejected. ' +

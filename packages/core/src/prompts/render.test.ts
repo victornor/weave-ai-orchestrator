@@ -250,6 +250,10 @@ describe('prompt rendering', () => {
     h.ctx.templatesDir = SHIPPED_TEMPLATES;
     const out = renderConductorInstructions(h.ctx, h.deps);
     expect(out).toContain('`kind: daemon.restarted`');
+    expect(out).toContain('use `weave_restart_summary` instead of the usual send and retry rules');
+    expect(out).toContain('Only on `storage: "absent"`');
+    expect(out).toContain('Never fall back to `weave_human_send`');
+    expect(out).toContain('inspect the original primary thread and channel status before acting');
     expect(out).toContain('a null `downAt` means the down time is unknown');
     expect(out).toContain('`lastAliveAt` is only an upper bound');
   });

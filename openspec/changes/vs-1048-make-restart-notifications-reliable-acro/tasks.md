@@ -6,7 +6,7 @@
 ## 2. Recover interrupted summaries
 
 - [x] 2.1 Expose Weaver-only check and submit operations scoped to a verified run wake and original notice. Test missing evidence, mixed wakes, authorization, destination stability and channel status.
-- [ ] 2.2 Update the Weaver template, skill and operations guidance with bounded recovery, explicit uncertainty and manual inspection steps. Test rendered instructions including the exception to ordinary write retries.
+- [x] 2.2 Update the Weaver template, skill and operations guidance with bounded recovery, explicit uncertainty and manual inspection steps. Test rendered instructions including the exception to ordinary write retries.
 
 ## 3. Verify with mocks
 

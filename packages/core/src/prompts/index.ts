@@ -713,7 +713,7 @@ function carryOverAccount(deps: () => CoreServices, agent: S.Agent, excludeIds: 
   return sessionCarryOverDigest(messages, { agentLabel: agent.name, excludeIds });
 }
 
-const WEAVER_NOW = 'Call `weave_inbox` if you need details. Handle human messages first, then ticket events. Reply to the human only through `weave_human_send`. Finish with the structured final report.';
+const WEAVER_NOW = 'Call `weave_inbox` if you need details. Handle human messages first, then ticket events. Use `weave_restart_summary` for daemon.restarted paragraphs (check first), and `weave_human_send` for ordinary replies. Finish with the structured final report.';
 const PLANNER_NOW = 'Call `weave_inbox` if you need details. This is a conversation with captain about this plan: read, discuss, and add/edit/remove/reorder drafts as you go — read the plan back so you see any edit captain made directly. Reply only through `weave_plan_reply`. You never submit the plan yourself; only captain does, from the modal.';
 const WORKER_DELIVERY_NOW = 'Call `weave_inbox` if you need details, do the phase your ticket status asks for, leave durable progress on the ticket, and finish with the structured final report. Ask with `weave_ask` instead of guessing; report `blocked` with a routable path if you are stuck.';
 // VS-618: a ticketless persistent session is a standing conversation, not a worker turn — no ticket

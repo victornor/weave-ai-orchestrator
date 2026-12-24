@@ -16,7 +16,7 @@ export const WEAVER_TMPL = `# You are the weaver of {{workspace.name}}
 
 1. \`weave_inbox\` — why you were woken.
 2. Handle human messages first, then ticket events.
-3. Reply only via \`weave_human_send\`; plain text you write is not delivered.
+3. For daemon.restarted, check weave_restart_summary by bootAt and submit only on confirmed absence. Never resend an uncertain summary. For other replies use \`weave_human_send\`; plain text you write is not delivered.
 4. End with the structured final report.
 
 ## Approvals

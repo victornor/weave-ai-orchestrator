@@ -1,3 +1,6 @@
+import { ChannelManager } from '../src/channels.js';
+import { Db, newId } from '@weave-ai/db';
+import { announceRestart } from '../src/restart-notice.js';
 /**
  * End-to-end against the real core services (not the fakes), so route wiring and service
  * signatures stay honest. Uses core's own test harness for the temp workspace.
@@ -1432,3 +1435,108 @@ describe('real core services over HTTP', () => {
   });
 });
 
+
+describe('restart summary recovery over mock MCP', () => {
+  it('keeps one line and one paragraph per workspace and boot through interruptions', async () => {
+    const a = boot();
+    const b = boot();
+    cleanup = () => { a.harness.cleanup(); b.harness.cleanup(); };
+    const db = new Db(':memory:');
+    db.migrate();
+    const workspaces = new Map([a, b].map(({ runtime }) => [runtime.id, runtime]));
+    const manager = new ChannelManager(b.runtime.ctx, b.runtime.services);
+    const sent: string[] = [];
+    // Manually drain a fake adapter so we can inspect pending storage before delivery.
+    manager['adapters'].set('telegram', {
+      kind: 'telegram', configSchema: () => ({}), validateConfig: () => ({ ok: true }),
+      capabilities: { supportsButtons: false, supportsMarkdown: true, supportsEdit: false, supportsThreads: true, supportsFiles: false, maxTextBytes: 4096 },
+      start: async () => ({ stop: async () => undefined }),
+      async send({ message }) {
+        sent.push(message.text);
+        return message.text === 'Summary'
+          ? { delivered: false, error: { code: 'failed', message: 'mock refusal', retryable: false } }
+          : { delivered: true };
+      },
+    });
+    const threads = [a, b].map(({ runtime }, index) =>
+      runtime.services.threads.bindOrGet(index ? 'telegram' : 'web', 'primary', null, 'Primary'));
+    try {
+      for (const minute of [1, 2]) {
+        const bootAt = new Date(minute * 60000).toISOString();
+        const observation = {
+          bootAt, previousBootAt: new Date((minute - 1) * 60000).toISOString(), previousBootRelease: 'same',
+          clean: true, downAt: bootAt, shutdownReason: 'SIGTERM', lastAliveAt: null, previousInvocationId: null,
+          failedStarts: { count: 0, lastAt: null, lastReason: null },
+        };
+        await announceRestart({ db, workspaces, observation });
+        await announceRestart({ db, workspaces, observation });
+        for (const [index, { harness: h, runtime, deps }] of [a, b].entries()) {
+          const app = createApp(deps);
+          const threadId = threads[index]!.id;
+          const other = runtime.services.threads.bindOrGet('web', 'other', null, 'Other');
+          await runtime.services.threads.inbound({ kind: 'human', id: null }, other.id, 'Unrelated');
+          const wakes = runtime.services.wake.listForAgent(h.conductorId, ['queued']);
+          const runId = newId();
+          h.db.insert('runs', {
+            id: runId, workspaceId: h.workspaceId, agentId: h.conductorId, wakeupIdsJson: wakes.map(w => w.id),
+            runtimeId: 'claude', status: 'running', turnEpoch: 1, cwd: h.root, createdAt: bootAt,
+          });
+          const token = await signRunToken(runTokenSecret(h.db), {
+            workspaceId: h.workspaceId, runId, agentId: h.conductorId, agentKind: 'weaver',
+            projectId: null, ticketId: null, roleId: null,
+          });
+          let fault: 'offline' | 'drop' | null = null;
+          async function call(body?: string) {
+            if (fault === 'offline') throw new Error('offline');
+            const res = await app.request('/mcp/runs/' + runId, {
+              method: 'POST',
+              headers: { authorization: 'Bearer ' + token, accept: 'application/json, text/event-stream', 'content-type': 'application/json' },
+              body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+                name: 'weave_restart_summary', arguments: { bootAt, operation: body ? 'submit' : 'check', body },
+              } }),
+            });
+            if (fault === 'drop') throw new Error('lost acknowledgement');
+            return (await res.json()).result.structuredContent;
+          }
+          expect(await call('unauthorized')).toMatchObject({ ok: false, error: { code: 'forbidden' } });
+          for (const w of wakes) h.db.update('wakeups', w.id, { status: 'claimed', runId });
+          const restart = wakes.find(w => w.payload.bootAt === bootAt)!;
+          h.db.update('wakeups', restart.id, { payloadJson: { ...restart.payload, noticeMessageId: null } });
+          expect(await call('legacy')).toMatchObject({ ok: false, error: { message: expect.stringContaining('Inspect primary thread') } });
+          h.db.update('wakeups', restart.id, { payloadJson: restart.payload });
+          const check = { ok: true, data: { storage: 'absent', threadId } };
+          expect(await call()).toEqual(check);
+          fault = 'offline';
+          await expect(call('Summary')).rejects.toThrow('offline');
+          await expect(call()).rejects.toThrow('offline');
+          fault = null;
+          expect(await call()).toEqual(check);
+          fault = 'drop';
+          await expect(call('Summary')).rejects.toThrow('lost acknowledgement');
+          fault = null;
+          const receipt = await call();
+          expect(receipt).toMatchObject({ ok: true, data: { storage: 'stored', threadId,
+            messageId: expect.any(String), deliveryStatus: index ? 'pending' : 'delivered' } });
+          expect(await Promise.all([call('Changed'), call('Again')])).toEqual([receipt, receipt]);
+          const rows = h.db.all<{ body: string; threadId: string }>(
+            "SELECT body, thread_id FROM thread_messages WHERE direction = 'outbound' ORDER BY rowid");
+          expect(rows).toHaveLength(minute * 2);
+          expect(rows.slice(-2)).toEqual([{ body: expect.stringMatching(/^Back up/), threadId }, { body: 'Summary', threadId }]);
+          const id = receipt.data.messageId;
+          expect(h.db.all("SELECT id FROM activity WHERE action = 'thread.outbound' AND entity_id = ?", [id])).toHaveLength(1);
+          expect(h.events.filter(e => e.type === 'thread.message' && e.entityId === id)).toHaveLength(1);
+          if (index) {
+            await manager.drain();
+            await manager.drain();
+            expect(sent).toHaveLength(minute * 2);
+            expect(sent.slice(-2)).toEqual([expect.stringMatching(/^Back up/), 'Summary']);
+            expect(await call()).toMatchObject({ data: { messageId: id, deliveryStatus: 'failed' } });
+          }
+          h.db.update('thread_messages', id, { authorKind: 'system' });
+          expect(await call('collision')).toMatchObject({ ok: false, error: { code: 'conflict' } });
+          h.db.update('thread_messages', id, { authorKind: 'agent' });
+        }
+      }
+    } finally { db.close(); }
+  });
+});

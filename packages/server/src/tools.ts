@@ -1183,6 +1183,35 @@ export const TOOLS: ToolDef[] = [
     },
   },
   {
+    name: 'weave_restart_summary', scope: 'weaver',
+    input: z.object({
+      bootAt: z.string().min(1), operation: z.enum(['check', 'submit']), body: z.string().trim().min(1).optional(),
+    }).strict(),
+    description: 'For a daemon.restarted wake, check by bootAt first. Submit the paragraph only if absent. After interruption check again. Stored confirms thread history only. Inspect channel status separately. Never resend via weave_human_send.',
+    handler: async (ctx, i) => {
+      if ((i.operation === 'submit') !== (i.body !== undefined)) {
+        throw new OcError('validation', 'Supply body only and always for submit.');
+      }
+      const { runId, agentId } = ctx.claims;
+      const { runs, wake, threads } = svc(ctx);
+      const ids = new Set(runs.get(runId).wakeupIds);
+      const claimed = wake.listForAgent(agentId, ['claimed']).filter(w => ids.has(w.id) && w.runId === runId);
+      const payload = flattenWakes(claimed).find(w => w.source === 'system' && w.requestedByKind === 'system'
+        && w.payload.kind === 'daemon.restarted' && w.payload.bootAt === i.bootAt)?.payload;
+      const threadId = payload?.noticeThreadId;
+      const messageId = payload?.noticeMessageId;
+      const unavailable = new OcError('forbidden', 'Restart notice unverified. Inspect primary thread history for this boot. Do not resend.');
+      if (typeof threadId !== 'string' || typeof messageId !== 'string') throw unavailable;
+      const line = threads.message(threadId, messageId);
+      if (line.direction !== 'outbound' || line.authorKind !== 'system') throw unavailable;
+      const msg = i.operation === 'check'
+        ? threads.restartSummary(ctx.actor, threadId, i.bootAt)
+        : await threads.outbound(ctx.actor, threadId, i.body, { runId, restartBootAt: i.bootAt });
+      if (!msg) return { storage: 'absent', threadId };
+      return { storage: 'stored', threadId, messageId: msg.id, deliveryStatus: msg.deliveryStatus };
+    },
+  },
+  {
     name: 'weave_human_send', scope: 'weaver',
     input: z.object({
       threadId: z.string().optional(), body: z.string().min(1), replyToMessageId: z.string().nullable().optional(),
@@ -1191,7 +1220,7 @@ export const TOOLS: ToolDef[] = [
         z.object({ paths: z.array(z.string().min(1)).min(1), zipName: z.string().min(1).optional() }),
       ])).min(1).max(ATTACHMENT_MAX_PER_MESSAGE).optional(),
     }),
-    description: 'Send text to the human on the originating channel. This is the ONLY way your words reach them — plain assistant text is recorded as the run summary and never delivered. One decision per message; never batch unrelated asks. ' +
+    description: 'Send text to the human on the originating channel. Use weave_restart_summary for daemon.restarted paragraphs. For ordinary replies this is the ONLY way your words reach them — plain assistant text is recorded as the run summary and never delivered. One decision per message; never batch unrelated asks. ' +
       'A single logical reply goes in one call, including long markdown with fences or tables; do not split across several sends. ' +
       'Titled links go in body as `[label](https://url)` and render as compact buttons in chat. ' +
       'replyToMessageId marks this message as answering one specific earlier human message, shown in the chat as a compact quote. Omit it to default to the human messages that woke this turn — every one no earlier reply in the turn has already answered, so several messages that arrived batched are all linked (the quote shows the newest, with a "+N more" marker). Pass null explicitly to send with no target regardless (use this for anything unrelated to what woke the turn, e.g. relaying a landed ticket in the same turn as answering a question). An id naming no message of the thread, or one from another thread, is rejected. ' +

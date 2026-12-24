@@ -21,6 +21,7 @@ export interface OpenCodeParseState {
   costUsd: number | null;
   isError: boolean;
   errorMessage: string | null;
+  contextOverflow?: boolean;
   /**
    * VS-573: `part.reason` of the last `step_finish`. `tool-calls` means the model asked for another
    * step; a stream that ends there was cut off (opencode swallows the provider error and exits 0).
@@ -32,6 +33,24 @@ type Json = Record<string, unknown>;
 const obj = (v: unknown): Json | null => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Json) : null);
 const str = (v: unknown): string | null => (typeof v === 'string' ? v : null);
 const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+
+// OpenCode SDK v2 ContextOverflowError and OpenAI-compatible APIError bodies.
+// Only return the diagnostic message, never the whole provider response.
+export function contextRejection(err: Json | null): string | null {
+  const data = obj(err?.['data']);
+  const typed = err?.['name'] === 'ContextOverflowError';
+  if (!typed && err?.['name'] !== 'APIError') return null;
+  const body = str(data?.['responseBody']);
+  if (body) {
+    try {
+      const provider = obj(obj(JSON.parse(body))?.['error']);
+      if (provider?.['code'] === 'context_length_exceeded') {
+        return str(provider['message']) ?? str(data?.['message']) ?? 'context_length_exceeded';
+      }
+    } catch { /* a typed rejection can have a non-JSON response */ }
+  }
+  return typed ? str(data?.['message']) ?? 'ContextOverflowError' : null;
+}
 
 const SHELL_TOOLS = new Set(['bash', 'shell']);
 const EDIT_TOOLS = new Set(['edit', 'write', 'patch', 'multiedit']);
@@ -73,6 +92,12 @@ export function createOpenCodeParser(opts: { resumed: boolean } = { resumed: fal
     const part = obj(msg['part']);
     switch (str(msg['type'])) {
       case 'step_start':
+        // An internal recovery can start another request after an overflow.
+        if (state.contextOverflow) {
+          state.contextOverflow = false;
+          state.isError = false;
+          state.errorMessage = null;
+        }
         out.push({ ts, type: 'turn.started', payload: { messageId: str(part?.['messageID']) } });
         break;
       case 'text': {
@@ -120,9 +145,12 @@ export function createOpenCodeParser(opts: { resumed: boolean } = { resumed: fal
         break;
       }
       case 'error': {
+        if (sid && state.sessionId !== sid) break;
         state.isError = true;
         const err = obj(msg['error']);
-        state.errorMessage = str(obj(err?.['data'])?.['message']) ?? str(err?.['name']) ?? 'opencode error';
+        const overflow = contextRejection(err);
+        state.contextOverflow = overflow !== null;
+        state.errorMessage = overflow ?? str(obj(err?.['data'])?.['message']) ?? str(err?.['name']) ?? 'opencode error';
         out.push({ ts, type: 'error', payload: { name: str(err?.['name']), message: truncate(state.errorMessage, 2000) } });
         break;
       }

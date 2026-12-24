@@ -180,6 +180,17 @@ describe('weave_run_inspect — phase and elapsed', () => {
     expect((d['phase'] as { current: string }).current).toBe('prepare_home');
   });
 
+  it('hides reversed wall-clock and legacy negative phase durations on worker inspection', async () => {
+    harness = makeHarness();
+    seed(harness, [ev('run.phase.timing', { phase: 'prepare_home', ms: -500 })],
+      run({ status: 'failed', errorCode: 'context_overflow', finishedAt: '2026-09-05T11:59:00Z' }));
+    const result = await call(harness, 'weave_run_inspect', { ref: 'ag_1' });
+    expect(result.data).toMatchObject({
+      run: { id: 'run_1', elapsedMs: null, elapsed: null, errorCode: 'context_overflow' },
+      phase: { completed: [{ phase: 'prepare_home', durationMs: null }] },
+    });
+  });
+
   it('reports no current phase once the run has finished, and a fixed elapsed time', async () => {
     harness = makeHarness();
     const finished = run({ status: 'succeeded', finishedAt: '2026-09-05T12:04:00.000Z', liveness: 'advanced', summary: 'Ticked tasks 1-3.' });

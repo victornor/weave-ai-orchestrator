@@ -54,7 +54,7 @@ export function createRunsService(ctx: WorkspaceContext, _deps: () => CoreServic
       if (filter.status?.length) { where.push(`status IN (${filter.status.map(() => '?').join(',')})`); params.push(...filter.status); }
       const sql = `FROM runs WHERE ${where.join(' AND ')}`;
       const total = ctx.db.get<{ n: number }>(`SELECT COUNT(*) n ${sql}`, params as never[])?.n ?? 0;
-      const order = filter.sort ? runsOrderBy(filter.sort, filter.dir ?? 'desc') : 'created_at DESC';
+      const order = filter.sort ? runsOrderBy(filter.sort, filter.dir ?? 'desc') : filter.agentId ? 'turn_epoch DESC, rowid DESC' : 'created_at DESC';
       const items = ctx.db.all<Run>(`SELECT * ${sql} ORDER BY ${order} LIMIT ? OFFSET ?`, [...params, filter.limit ?? 50, filter.offset ?? 0] as never[]);
       return { items, total };
     },

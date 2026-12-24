@@ -20,7 +20,7 @@
  * start, the deltas as partials, and the permission and end-of-turn signals.
  */
 import type { RuntimeEvent, RuntimePartial } from '@weave-ai/runtime-sdk';
-import { createOpenCodeParser, toolEvents } from './events.js';
+import { contextRejection, createOpenCodeParser, toolEvents } from './events.js';
 
 type Json = Record<string, unknown>;
 const obj = (v: unknown): Json | null => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Json) : null);
@@ -61,7 +61,13 @@ export function createOpenCodeServeTranslator(opts: { resumed: boolean; sessionI
     switch (type) {
       case 'message.updated': {
         const info = obj(props['info']);
-        if (info && str(info['role']) === 'assistant' && str(info['id'])) assistantMessages.add(str(info['id'])!);
+        if (info && str(info['role']) === 'assistant' && str(info['id'])) {
+          assistantMessages.add(str(info['id'])!);
+          const error = obj(info['error']);
+          if (contextRejection(error) !== null) {
+            out.events.push(...feed('error', sid, null, { error }));
+          }
+        }
         break;
       }
       case 'message.part.updated': {

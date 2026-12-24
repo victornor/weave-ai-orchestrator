@@ -63,7 +63,7 @@ function finishTurn(a: {
   const incomplete = outcome.exitCode === 0 && !outcome.timedOut && !st.isError && st.lastStepReason === 'tool-calls';
   const failed = outcome.exitCode !== 0 || outcome.timedOut || st.isError || incomplete;
   // The provider error the CLI logged for this session, if the turn ended without succeeding.
-  const providerError = failed ? readProviderError(providerLog, logOffset, st.sessionId ?? built.sessionId ?? null) : null;
+  const providerError = failed && !st.contextOverflow ? readProviderError(providerLog, logOffset, st.sessionId ?? built.sessionId ?? null) : null;
   if (providerError) {
     // A typed event on the run, so the run page and `weave_run_inspect` show the provider's words
     // rather than only "interrupted"; the engine also keeps the message on the run row.
@@ -82,7 +82,9 @@ function finishTurn(a: {
   const classified = failed ? classifyError(outcome.exitCode ?? 1, `${st.errorMessage ?? ''}\n${outcome.stderr}`) : null;
   // A real classification (auth, quota, transient) wins; the provider's own message beats the
   // generic `unknown` a silent CLI retry leaves behind.
-  const error = incomplete
+  const error = failed && st.contextOverflow
+    ? { code: 'context_overflow', family: 'tooling' as const, message: truncate(st.errorMessage ?? 'OpenCode context window exhausted', 4000) }
+    : incomplete
     ? { code: 'incomplete_turn', family: 'transient_upstream' as const, message: truncate(providerError ? `opencode ended mid-work; provider ${providerError.provider ?? 'unknown'}: ${providerError.message}` : 'opencode exited after a tool-calls step without finishing the turn', 4000) }
     : failed
     ? (classified && classified.family !== 'unknown' ? classified : providerError

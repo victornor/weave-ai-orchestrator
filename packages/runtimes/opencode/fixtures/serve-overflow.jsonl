@@ -1,0 +1,2 @@
+{"type":"session.error","properties":{"sessionID":"ses_x","error":{"name":"ContextOverflowError","data":{"message":"1062682 > 1048576"}}}}
+{"type":"session.idle","properties":{"sessionID":"ses_x"}}

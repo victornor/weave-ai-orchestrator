@@ -152,3 +152,20 @@ describe('opencode provider errors (VS-461)', () => {
     expect(parseOpenCodeProviderErrors(`${ERROR_LINE}\n${later}`, SESSION)?.message).toBe('429 rate limited');
   });
 });
+
+it('keeps the last completed context separate from a structured API rejection', () => {
+  const parser = createOpenCodeParser({ resumed: true });
+  for (const line of readFileSync(new URL('../fixtures/turn-tool-report.jsonl', import.meta.url), 'utf8').trim().split('\n')) parser.handle(line);
+  const { usage, contextTokens, sessionId } = parser.state;
+  const reject = (sessionID: string | null) => parser.handle(JSON.stringify({
+    type: 'error', sessionID, error: { name: 'APIError', data: {
+      responseBody: JSON.stringify({ error: { code: 'context_length_exceeded', message: '9000 > 8192' } }),
+    } },
+  }));
+  reject('other');
+  expect(parser.state.isError).toBe(false);
+  reject(sessionId);
+  expect(parser.state).toMatchObject({ contextOverflow: true, errorMessage: '9000 > 8192', usage, contextTokens });
+  parser.handle(JSON.stringify({ type: 'step_start', sessionID: sessionId }));
+  expect(parser.state.isError).toBe(false);
+});

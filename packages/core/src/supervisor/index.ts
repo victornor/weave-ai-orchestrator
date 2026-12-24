@@ -11,7 +11,7 @@ import type { Actor, CoreServices, Supervisor } from '../api.js';
 import { runState } from '../runs/active.js';
 import { recordActivity } from '../events.js';
 import { tx } from '../tickets/tx.js';
-import { parkForHuman, runProducedEvidence } from '../runs/engine.js';
+import { parkForHuman, runProducedEvidence, unresolvedOverflow } from '../runs/engine.js';
 import { recheckRuntimeLogin } from '../runs/authgate.js';
 import { judgeMergeChecks, type MergeStallVerdict } from './merge-stall.js';
 import { allWorkerStallStates, createWorkerStallState, deleteWorkerStallState, getWorkerStallState, recordEscalation, recordRecoveryAttempt } from './stall-state.js';
@@ -253,9 +253,16 @@ export function createSupervisor(ctx: WorkspaceContext, deps: () => CoreServices
         log.warn({ runId: run.id, pid: run.pid, pgid: run.pgid }, 'killed an orphaned run process left by the previous daemon');
       }
       log.warn({ runId: run.id, agentId: run.agentId }, 'run was interrupted by a daemon restart');
-      ctx.db.update('runs', run.id, { status: 'interrupted', finishedAt: nowIso(), errorCode: 'interrupted', errorFamily: 'tooling' });
-      ctx.db.run("UPDATE wakeups SET status = 'failed', finished_at = ? WHERE run_id = ? AND status IN ('claimed','queued')", [nowIso(), run.id]);
-      ctx.db.update('agents', run.agentId, { status: 'active', updatedAt: nowIso() });
+      // Preserve the actual inbox during an interrupted context handoff. A
+      // generic boot retry alone has no pending input or attachment references.
+      const restored = ctx.db.transaction(() => {
+        ctx.db.update('runs', run.id, { status: 'interrupted', finishedAt: nowIso(), errorCode: 'interrupted', errorFamily: 'tooling' });
+        const handoff = run.runtimeId === 'opencode' && unresolvedOverflow(ctx, run.agentId);
+        const count = handoff && ctx.db.run("UPDATE wakeups SET status = 'queued', claimed_at = NULL, run_id = NULL WHERE run_id = ? AND status IN ('claimed','queued')", [run.id]).changes;
+        if (!count) ctx.db.run("UPDATE wakeups SET status = 'failed', finished_at = ? WHERE run_id = ? AND status IN ('claimed','queued')", [nowIso(), run.id]);
+        ctx.db.update('agents', run.agentId, { status: 'active', updatedAt: nowIso() });
+        return count;
+      });
       // VS-667: the restart changed this worker's live-readiness; the other resume paths all emit a
       // `worker.status: active`, so the rail's Live badge drops it from its own event rather than
       // waiting for another read to happen to refresh.
@@ -266,6 +273,7 @@ export function createSupervisor(ctx: WorkspaceContext, deps: () => CoreServices
         deps().decisions.supersedeWorkerStopCards({ kind: 'system', id: null }, run.agentId, `the worker was resumed after a daemon restart at ${nowIso()}`);
       } catch (e) { log.warn({ runId: run.id, agentId: run.agentId, err: String(e) }, 'closing a recovered worker\'s stop cards failed'); }
       supervisorEvent(run.id, 'boot_recovery', { previousStatus: 'running' });
+      if (restored) continue;
       try {
         deps().wake.enqueue(run.agentId, { source: 'retry', reason: 'previous turn was interrupted', payload: { retryOfRunId: run.id, interrupted: true }, idempotencyKey: `boot-retry:${run.id}`, requestedBy: { kind: 'system', id: null } });
       } catch (e) { log.warn({ err: String(e) }, 'could not re-queue the interrupted run'); }

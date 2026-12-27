@@ -1,3 +1,4 @@
+import { held, localGate } from './local-verification.js';
 import { MergeDrift, mergeCopy, verifyPr, type MergeBinding, type PrEvidence } from './merge-binding.js';
 import { newId, nowIso, ticketRow, type Db } from '@weave-ai/db';
 import {
@@ -1206,6 +1207,7 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
       `${t.identifier}'s pull request ${url} is still a draft and cannot be merged; bring it out of draft and transition to in_review again (${reason})`,
       { url, ticketId: t.id },
     );
+    await localGate(ctx.paths.state, t.id, t.projectId, url)?.controls('ready');
     if (!forge.markPullRequestReady) throw draftError('the forge cannot mark a pull request ready');
     try {
       await forge.markPullRequestReady(p.clonePath, url);
@@ -1879,6 +1881,7 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
       // A retry (or a worker that opens one itself) must never create a second pull request for the
       // same branch, and must never flip an existing non-draft one back to draft.
       const existing = forge.pullRequestForBranch ? await forge.pullRequestForBranch(project.clonePath, branch) : null;
+      if (!existing && held(ctx.paths.state, t.id)) throw new OcError('merge_unverified', 'Held ticket requires an existing PR');
       const pr = existing ?? await forge.createPullRequest(project.clonePath, {
         branch, base: landingBranchOf(project, t), title: input.title, body: input.body ?? '',
       });
@@ -1960,6 +1963,10 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
           const remoteSha = heads.get(branch);
           if (!remoteSha || seen.has(branch)) continue;
           seen.add(branch);
+          if (held(ctx.paths.state, t.id)) {
+            result.kept.push({ branch, reason: 'Local verification hold' });
+            continue;
+          }
           const verdict = await evaluateBranch({
             forge, cwd: p.clonePath, branch, protectedBranches, prUrl: pr?.url ?? null, remoteSha, landingRef: `origin/${landingBranchOf(p, t)}`,
           }).catch((e: unknown) => ({ delete: false as const, reason: e instanceof Error ? e.message : String(e) }));
@@ -1977,6 +1984,10 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
     async mergeDone(actor, id, info) {
       const t = get(id);
       if (t.status !== 'merging') throw new OcError('wrong_status', `${t.identifier} is ${t.status}, not merging`);
+      const selected = held(ctx.paths.state, t.id);
+      if (selected && (!t.projectId || !existsSync(deps().projects.get(t.projectId).clonePath) || !grantOf(t))) {
+        throw new OcError('merge_unverified', 'Local verification requires a project clone and grant');
+      }
       // Land the delivery into the primary clone first (ff for local-branch; verify containment for pr). Not landed → the worker keeps the ticket in merging.
       let landInfo: LandResult | null = null;
       let trustedMerge: string | undefined;
@@ -2007,6 +2018,8 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
           // separate ones either side of the merge, or a ticket landing on the same project
           // concurrently could archive against a base this ticket's own merge has since moved past.
           landInfo = await serialize(project.id, async () => {
+            const gate = localGate(ctx.paths.state, t.id, t.projectId, prProduct(t)?.url);
+            if (selected !== Boolean(gate) || (gate && mode !== 'pr')) throw new OcError('merge_unverified', 'Verification scope changed');
             // VS-358: read inside the lock, immediately before landing — not before `serialize(...)`
             // is even called, or a ticket that queued behind another landing for this project would
             // scope its reconciliation diff to more than its own landing actually changed.
@@ -2029,6 +2042,7 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
                       (fresh.policies['deliveryMode'] ?? ctx.config.defaults.deliveryMode) !== 'pr') {
                     throw new MergeDrift('Queued delivery changed');
                   }
+                  if (gate && JSON.stringify(grantOf(current)?.binding) !== JSON.stringify(binding)) throw new MergeDrift('Grant binding changed');
                   verifyPr(fresh, current, url, branch, binding.sha, state, binding, info.method);
                 };
                 const read = async () => {
@@ -2038,17 +2052,51 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
                   return state;
                 };
                 const state = await read();
-                cleanupTarget = { project: p, branch, prUrl: url };
-                if (forge && state.state === 'open') {
-                  // Not yet merged: the daemon lands it now (VS-327), archiving the ticket's own
-                  // OpenSpec change onto its branch first (if it has one) and merging with the
-                  // project's configured method — the worker no longer runs `gh pr merge` itself.
-                  const method = binding.method;
-                  // A landing failure other than "checks still pending" is real: the worker already
-                  // learns of it synchronously (this call's own thrown error), but a comment leaves a
-                  // durable trail for anyone reviewing the ticket later too (task 2.7). No `unblock`
-                  // and no weaver wake — the worker is expected to resolve and retry on its own, the
-                  // same way it already handles a plain rebase conflict.
+                if (!forge) throw new OcError('merge_unverified', 'Missing forge');
+                const attempt = (finish?: (archive: string | null) => Promise<never>) => attemptArchiveThenMerge({
+                  local: gate && finish ? { finish, beforePush: () => gate.controls('push') } : undefined,
+                  clonePath: p.clonePath, branch, landingBranch: landingBranchOf(p, t), changeName: t.openspecChangeName, forge, prUrl: url, method: binding.method,
+                  authority: {
+                    sha: binding.sha,
+                    verify: observed => {
+                      verify(observed);
+                      if (observed.state !== 'open') throw new MergeDrift('PR no longer open');
+                    },
+                    advance: sha => {
+                      const current = get(t.id);
+                      if (!sha || grantOf(current)?.id !== grant.id) throw new MergeDrift('Merge grant changed');
+                      binding = { ...binding, sha };
+                      touch(t.id, { deliveryJson: { ...current.delivery, mergeGrant: { ...grant, binding } } });
+                    },
+                  },
+                  // VS-787: a task is often a small fix whose worker never wrote the change the
+                  // ticket was bound to; that is "nothing to archive", not a landing failure.
+                  missingChangeIsOk: t.kind === 'task',
+                  onArchiveSkipped: () => systemComment(t.id, 'no OpenSpec change; archive skipped', actor),
+                  requiresCi: (p.policies as { requireCi?: boolean } | null)?.requireCi !== false,
+                  // VS-393: the forge could not tell the repo has no CI, and no rollup appeared
+                  // within the wait limit — merge anyway, with one line on the ticket saying so.
+                  // VS-768: the forge says the repository has no workflow files at all, so there is
+                  // nothing to wait for; it lands, and the ticket says why.
+                  onNoCiRepository: () => systemComment(t.id, 'landed without CI because the repository has no GitHub Actions workflows', actor),
+                  onNoCiTimeout: () => systemComment(t.id, 'no checks appeared within the wait limit; the forge could not confirm the repository has CI, so the merge proceeds as for a project with none', actor),
+                  // VS-467: the head had no usable run for a CI repository; one empty trigger
+                  // commit was pushed to start a fresh pull_request run. The landing still waits
+                  // for its success, never merging on the trigger.
+                  onChecksRetriggered: () => systemComment(t.id, 'no usable CI run existed for the landing head; pushed a trigger commit to start a fresh pull_request run and is still waiting for it to succeed before merging', actor),
+                  scratch: { stateDir: ctx.paths.state, projectSlug: p.slug, label: t.identifier },
+                });
+                if (gate) {
+                  const receipt = await gate.land(p.clonePath, grant.id, () => binding, read, async finish => {
+                    const result = await attempt(finish);
+                    throw new OcError('merge_unverified', 'Local preparation stopped: ' +
+                      ('detail' in result ? result.detail : result.kind));
+                  });
+                  mergeCommit = trustedMerge = receipt.commit;
+                  archivedByNewFlow = true;
+                  newFlowArchivedAs = receipt.archive;
+                } else if (forge && state.state === 'open') {
+                  cleanupTarget = { project: p, branch, prUrl: url };
                   const failLanding = (action: string): never => {
                     systemComment(t.id, action, actor);
                     recordActivity(db, ws, actor, 'ticket.merge_archive_failed', 'ticket', t.id, { error: action }, t.id);
@@ -2056,38 +2104,7 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
                   };
                   let outcome: Awaited<ReturnType<typeof attemptArchiveThenMerge>>;
                   try {
-                    outcome = await attemptArchiveThenMerge({
-                      clonePath: p.clonePath, branch, landingBranch: landingBranchOf(p, t), changeName: t.openspecChangeName, forge, prUrl: pr.url, method,
-                      authority: {
-                        sha: binding.sha,
-                        verify: observed => {
-                          verify(observed);
-                          if (observed.state !== 'open') throw new MergeDrift('PR no longer open');
-                        },
-                        advance: sha => {
-                          const current = get(t.id);
-                          if (!sha || grantOf(current)?.id !== grant.id) throw new MergeDrift('Merge grant changed');
-                          binding = { ...binding, sha };
-                          touch(t.id, { deliveryJson: { ...current.delivery, mergeGrant: { ...grant, binding } } });
-                        },
-                      },
-                      // VS-787: a task is often a small fix whose worker never wrote the change the
-                      // ticket was bound to; that is "nothing to archive", not a landing failure.
-                      missingChangeIsOk: t.kind === 'task',
-                      onArchiveSkipped: () => systemComment(t.id, 'no OpenSpec change; archive skipped', actor),
-                      requiresCi: (p.policies as { requireCi?: boolean } | null)?.requireCi !== false,
-                      // VS-393: the forge could not tell the repo has no CI, and no rollup appeared
-                      // within the wait limit — merge anyway, with one line on the ticket saying so.
-                      // VS-768: the forge says the repository has no workflow files at all, so there is
-                      // nothing to wait for; it lands, and the ticket says why.
-                      onNoCiRepository: () => systemComment(t.id, 'landed without CI because the repository has no GitHub Actions workflows', actor),
-                      onNoCiTimeout: () => systemComment(t.id, 'no checks appeared within the wait limit; the forge could not confirm the repository has CI, so the merge proceeds as for a project with none', actor),
-                      // VS-467: the head had no usable run for a CI repository; one empty trigger
-                      // commit was pushed to start a fresh pull_request run. The landing still waits
-                      // for its success, never merging on the trigger.
-                      onChecksRetriggered: () => systemComment(t.id, 'no usable CI run existed for the landing head; pushed a trigger commit to start a fresh pull_request run and is still waiting for it to succeed before merging', actor),
-                      scratch: { stateDir: ctx.paths.state, projectSlug: p.slug, label: t.identifier },
-                    });
+                    outcome = await attempt();
                   } catch (e) {
                     if (e instanceof MergeDrift) throw e;
                     const action = `landing failed: ${e instanceof Error ? e.message : String(e)}`;
@@ -2117,6 +2134,7 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
                   archivedByNewFlow = true;
                   newFlowArchivedAs = outcome.archivedAs;
                 } else if (state?.state === 'merged' && state.mergeCommit) {
+                  cleanupTarget = { project: p, branch, prUrl: url };
                   // Already merged out of band, or a previous attempt reached the merge but crashed
                   // before finishing the bookkeeping below — trust the forge, same as before VS-327.
                   if (info.mergeCommit && !sameGitSha(info.mergeCommit, state.mergeCommit)) {
@@ -2357,6 +2375,7 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
      */
     async landArchiveBackfill(actor, input) {
       const t = get(input.ticketId);
+      if (held(ctx.paths.state, t.id)) return { landed: false, reason: 'Local verification hold' };
       const fail = (reason: string, quiet = false): { landed: false; reason: string } => {
         recordArchiveLandingFailure(t, input.changeName, input.prUrl, reason, actor, quiet);
         return { landed: false, reason };

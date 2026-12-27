@@ -1,3 +1,6 @@
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -133,6 +136,110 @@ describe('mergeDone lands an open PR itself (VS-327)', () => {
     h.db.update('tickets', t.id, { status: 'merging', deliveryJson: { ...tickets.get(t.id).delivery, mergeGrant: { id: newId(), binding } } });
     return t.id;
   }
+
+  it.each(['valid', 'wrong tree'])('holds across reloads and verifies %s after a lost merge receipt', async scenario => {
+    await git(['checkout', '-b', BRANCH], clone);
+    await commit(clone, 'a.ts', 'export const a = 1;', 'candidate');
+    await git(['push', 'origin', BRANCH], clone);
+    await git(['checkout', 'main'], clone);
+    const id = await fileMergingTicket('task', null);
+    const forge = openPrForge();
+    h.ctx.registries.forges.set('github', forge);
+    const root = join(h.ctx.paths.state, 'local-verification');
+    const folder = join(root, id);
+    mkdirSync(folder, { recursive: true });
+    const run = () => tickets.mergeDone(AGENT, id, {});
+    await expect(run()).rejects.toThrow();
+    const keys = generateKeyPairSync('ed25519');
+    const expiresAt = new Date(Date.now() + 600000).toISOString();
+    const digest = 'a'.repeat(64);
+    const check = { context: 'build', producer: 'app-1' };
+    const policy = { ticketId: id, projectId: h.projectId, repo: 'https://example.com/acme/api', pr: 42,
+      expiresAt, policyDigest: digest, environmentDigest: digest, suites: ['core'],
+      checks: [{ ...check, allow: 'absent' }], publicKey: keys.publicKey.export({ type: 'spki', format: 'pem' }) };
+    writeFileSync(join(folder, 'policy.json'), JSON.stringify(policy));
+    await expect(run()).rejects.toThrow();
+    const ops: string[] = [];
+    let mode = 'denied';
+    let commitSha = '';
+    const server = createServer(async (req, res) => {
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      const { op, input } = JSON.parse(raw);
+      ops.push(op);
+      let data: unknown;
+      if (op === 'controls') data = { authorized: true, enforcedNoRuns: mode !== 'denied' };
+      if (op === 'dispatch') data = 'accepted';
+      if (op === 'proof') {
+        data = { request: mode === 'drift' ? { ...input, baseSha: '0'.repeat(40) } : input,
+          issuedAt: new Date().toISOString(), expiresAt: mode === 'expired' ? new Date(0).toISOString() : expiresAt,
+          results: (mode === 'missing' ? ['head'] : ['head','integrated']).map(target => ({
+            target, suite: 'core', tree: input.headTree, logDigest: digest, outcome: mode === 'failed' ? 'fail' : 'pass',
+          })) };
+      }
+      if (op === 'guard') data = { token: 'test', exclusiveWriter: mode !== 'unfenced',
+        enforcedNoRuns: true, authorizedResume: true, snapshot: { complete: true, reviewsSatisfied: true,
+          protectionsSatisfied: true, checks: [{ ...check, required: mode === 'required',
+            outcome: mode === 'red' ? 'failure' : 'absent' }] } };
+      if (op === 'merge') {
+        if (scenario === 'wrong tree') {
+          // Simulate a forge receipt for an unrelated commit with the right base.
+          await commit(clone, 'wrong.ts', 'unexpected', 'wrong tree');
+          await git(['push', 'origin', 'main'], clone);
+          commitSha = await head(clone);
+          const read = forge.prState;
+          forge.prState = async (...args) => ({ ...await read(...args), state: 'merged', mergeCommit: commitSha });
+          res.writeHead(503).end();
+          return;
+        }
+        commitSha = (await forge.mergePr!(clone, policy.repo + '/pull/42', 'squash')).mergeCommit!;
+        // Lose the response after the forge accepted the write.
+        res.writeHead(503).end();
+        return;
+      }
+      if (op === 'receipt') data = commitSha;
+      const bytes = Buffer.from(JSON.stringify({ requestDigest: createHash('sha256').update(raw).digest('hex'), data }));
+      res.end(JSON.stringify({ payload: bytes.toString('base64'),
+        signature: mode === 'tampered' ? 'bad' : sign(null, bytes, keys.privateKey).toString('base64') }));
+    });
+    server.listen(join(root, 'controller.sock'));
+    await once(server, 'listening');
+    try {
+      await expect(run()).rejects.toThrow();
+      expect(ops).toEqual(['controls']);
+      mode = 'prepare';
+      await expect(run()).rejects.toThrow(/Await operator resume/);
+      expect(ops.slice(-2)).toEqual(['controls','dispatch']);
+      await tickets.stop();
+      tickets = createTicketsService(h.ctx, h.deps);
+      h.services.tickets = tickets;
+      for (mode of ['tampered','expired','missing','failed','drift','unfenced','required','red']) {
+        await expect(run()).rejects.toThrow();
+        expect(tickets.get(id).status).toBe('merging');
+      }
+      expect(ops.filter(op => op === 'dispatch')).toHaveLength(1);
+      expect(forge.mergePr).not.toHaveBeenCalled();
+      mode = 'success';
+      const originalBase = await head(origin, 'main');
+      await git(['update-ref', 'refs/heads/main', await head(origin, BRANCH)], origin);
+      await expect(run()).rejects.toThrow(/candidate drift/);
+      expect(ops).not.toContain('merge');
+      await git(['update-ref', 'refs/heads/main', originalBase], origin);
+      await expect(run()).rejects.toThrow(/Controller refused/);
+      expect(tickets.get(id).status).toBe('merging');
+      if (scenario === 'wrong tree') {
+        await expect(run()).rejects.toThrow(/tree or parent mismatch/);
+        expect(tickets.get(id).status).toBe('merging');
+        expect(ops.filter(op => op === 'merge')).toHaveLength(1);
+        return;
+      }
+      const results = await Promise.allSettled([run(), run()]);
+      expect(results.some(r => r.status === 'fulfilled')).toBe(true);
+      expect(tickets.get(id).status).toBe('done');
+      expect(ops.filter(op => op === 'merge')).toHaveLength(1);
+      expect(await head(origin, 'main')).toBe(commitSha);
+    } finally { server.close(); }
+  });
 
   it('archives the ticket\'s change onto the branch and merges it itself when the PR is still open', async () => {
     // The base spec exists on `main` before the ticket branches — a real change's delta always

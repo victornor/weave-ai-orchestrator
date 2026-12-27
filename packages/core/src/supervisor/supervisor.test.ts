@@ -822,6 +822,16 @@ describe('supervisor scheduled passes', () => {
         h.ctx.registries.forges.set('github', { id: 'github', detect: async () => true, prState, mergePr: async () => ({}) } as never);
       }
 
+      it('never retries a held merge when hosted checks resolve', async () => {
+        const id = seedMergingPr({ deliveryJson: { ciState: 'pending' } });
+        mkdirSync(join(h.ctx.paths.state, 'local-verification', id), { recursive: true });
+        setForge(vi.fn(async () => ({ state: 'open', ciState: 'success', headSha: 'prepared' })));
+        await supervisor.tick();
+        expect(wakesFor(id)).toEqual([]);
+        expect(h.db.get<{ delivery: unknown }>('SELECT delivery_json FROM tickets WHERE id = ?', [id])?.delivery)
+          .toMatchObject({ ciState: 'pending' });
+      });
+
       it('preserves the grant advanced while the forge poll was outstanding', async () => {
         const ticketId = seedMergingPr();
         const mergeGrant = { id: 'approval', binding: { sha: 'prepared' } };

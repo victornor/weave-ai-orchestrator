@@ -1,3 +1,4 @@
+import { held } from '../tickets/local-verification.js';
 /**
  * OpenSpecService (PLAN §12.2/§12.4): the daemon's read-only view of a ticket's OpenSpec change, the
  * `proposed` gate, and the post-merge archive. Read commands run where the change actually lives — the
@@ -236,6 +237,7 @@ export function createOpenSpecService(ctx: WorkspaceContext, deps: () => CoreSer
      * project has no forge and no protected-branch risk, so it still commits directly, unchanged.
      */
     async archiveAfterMerge(ticketId) {
+      if (held(ctx.paths.state, ticketId)) return { archivedAs: null, skipped: 'local verification hold' };
       const ticket = deps().tickets.get(ticketId);
       const changeName = ticket.openspecChangeName;
       const project = projectRow(ctx.db, ticket.projectId);

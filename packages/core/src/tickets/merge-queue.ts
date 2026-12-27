@@ -1,3 +1,4 @@
+import { held } from './local-verification.js';
 /**
  * The per-project merge queue (PLAN §11.4). A ticket that enters `merging` joins its project's queue;
  * the queue admits tickets to the active merge step in join order, at most `mergeConcurrency` at a
@@ -145,11 +146,13 @@ export function createMergeQueue(ctx: WorkspaceContext, deps: () => CoreServices
    * brought, so the caller can leave the ticket at the front rather than let the next one jump it.
    */
   async function admit(ticket: Ticket): Promise<void> {
-    const workerId = await workerFor(ticket);
+    const local = held(ctx.paths.state, ticket.id);
+    const workerId = local ? null : await workerFor(ticket);
     const now = nowIso();
     db.run('UPDATE tickets SET merge_started_at = ?, updated_at = ? WHERE id = ? AND merge_started_at IS NULL', [now, now, ticket.id]);
     const updated = find(ticket.id);
     if (updated) ctx.events.emit('ticket.updated', 'ticket', ticket.id, updated);
+    if (local) return; // Operator drives preparation and resume. Never wake a worker to sync/push.
     if (!workerId) {
       log.warn({ ticket: ticket.identifier }, 'merge queue admitted a ticket that has no role to merge it');
       return;

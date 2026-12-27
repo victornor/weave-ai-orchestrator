@@ -10,6 +10,8 @@ without the other.
 
 ### Requirement: Requesting landing triggers archive-then-merge, not a check on a completed merge
 
+For opted-in local verification the daemon SHALL pause after preparation, including when no archive is needed, and require guarded resume before merging. The following sequence otherwise applies with that pause.
+
 When a worker requests landing for a ticket that carries an OpenSpec change, the daemon SHALL, before
 any merge happens: verify the ticket's branch is a fast-forward descendant of the current tip of its
 effective landing branch, archive the change onto that branch, push the archived branch, and only then
@@ -31,6 +33,10 @@ with no archive step, exactly as if the ticket had an already-archived, empty ch
 
 - **WHEN** a worker requests landing for a ticket that carries no OpenSpec change
 - **THEN** the merge is performed with no archive step attempted
+
+#### Scenario: Held PR with no change
+- **WHEN** a locally verified PR needs no archive
+- **THEN** preparation stops for evidence
 
 ### Requirement: A merely stale branch is updated by the daemon; only a real conflict is sent back to the worker
 
@@ -243,6 +249,8 @@ the landing is retried once the checks the transition started have registered.
 
 ### Requirement: A repository with no CI, or one the forge cannot classify, still lands
 
+This fallback SHALL apply only outside local verification. Held PRs require authenticated evidence even when no CI exists.
+
 Before treating an absent rollup as "not yet", the landing sequence SHALL ask the forge whether the
 repository has any CI workflows at all. A workflow counts only when it is an active workflow file
 under `.github/workflows/`; the forge's built-in dynamic workflows and disabled workflows SHALL NOT
@@ -319,6 +327,10 @@ project with `requireCi` set to false SHALL still merge on an absent rollup as a
 
 - **WHEN** a pull request reports no checks and a combined status of pending with zero statuses
 - **THEN** the check state is read as none, not pending
+
+#### Scenario: Held PR with unknown CI
+- **WHEN** a locally verified PR has unclassifiable hosted checks
+- **THEN** no timeout permits landing
 
 ### Requirement: A task ticket whose bound change does not exist lands with the archive skipped
 When the daemon lands a ticket of kind `task` and the ticket's bound OpenSpec change exists neither under `openspec/changes/` nor in the archive of the ticket's branch, it SHALL skip archiving, merge normally, and record a status comment on the ticket saying that no OpenSpec change existed and the archive was skipped. A `task` ticket whose change exists SHALL be archived as before. A ticket of kind `change` whose bound change does not exist SHALL still fail the landing with `openspec_archive_blocked`.

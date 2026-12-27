@@ -1,3 +1,4 @@
+import { held } from '../tickets/local-verification.js';
 import { existsSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { nowIso } from '@weave-ai/db';
@@ -406,6 +407,7 @@ export function createSupervisor(ctx: WorkspaceContext, deps: () => CoreServices
       [ctx.workspaceId, ...WORKER_STATUSES],
     );
     for (const ticket of tickets) {
+      if (ticket.status === 'merging' && held(ctx.paths.state, ticket.id)) continue;
       if (liveWorkerFor(ticket.id)) continue;
       const role = ctx.db.get<{ id: string; status: string; name: string }>('SELECT id, status, name FROM roles WHERE id = ?', [ticket.assigneeRoleId!]);
       if (!role || role.status !== 'active') continue;
@@ -866,6 +868,7 @@ export function createSupervisor(ctx: WorkspaceContext, deps: () => CoreServices
     const cap = ctx.config.defaults.stalledWorkerMaxAutoRecoverAttempts ?? 2;
     const now = nowIso();
     for (const row of stalledWorkers()) {
+      if (held(ctx.paths.state, row.ticketId)) continue;
       let state = getWorkerStallState(ctx, row.id);
       if (!state) {
         createWorkerStallState(ctx, row.id, row.ticketId, now);
@@ -1266,7 +1269,7 @@ export function createSupervisor(ctx: WorkspaceContext, deps: () => CoreServices
       } catch (e) {
         log.warn({ ticket: row.identifier, err: String(e) }, 'held-review head check failed during reconcile');
       }
-      if (pr.state !== 'merged') continue;
+      if (pr.state !== 'merged' || held(ctx.paths.state, row.ticketId)) continue;
 
       const note = `the pull request was merged on the forge${pr.mergeCommit ? ` (${pr.mergeCommit.slice(0, 12)})` : ''}`;
       try {
@@ -1394,7 +1397,7 @@ export function createSupervisor(ctx: WorkspaceContext, deps: () => CoreServices
     );
     const seen = new Set<string>();
     for (const row of rows) {
-      if (seen.has(row.id)) continue;
+      if (seen.has(row.id) || held(ctx.paths.state, row.id)) continue;
       seen.add(row.id);
       if (!existsSync(row.clonePath)) continue;
       const pr = await forge.prState(row.clonePath, row.url).catch((e: unknown) => {
@@ -1515,6 +1518,7 @@ export function createSupervisor(ctx: WorkspaceContext, deps: () => CoreServices
       [ctx.workspaceId],
     );
     for (const t of rows) {
+      if (held(ctx.paths.state, t.id)) continue;
       const project = t.projectId ? projects.get(t.projectId) : undefined;
       if (!project || !existsSync(project.clonePath)) continue;
       // VS-389: once the change is archived on the landing branch (however it got there), a pending

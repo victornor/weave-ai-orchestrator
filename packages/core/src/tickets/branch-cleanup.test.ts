@@ -246,6 +246,16 @@ describe('branch cleanup after merge (VS-770)', () => {
       return { ticketId, mergeCommit, branchHead };
     }
 
+    it('retains a locally verified source branch during pruning', async () => {
+      const { ticketId, mergeCommit, branchHead } = await doneTicketWithBranch();
+      mkdirSync(join(h.ctx.paths.state, 'local-verification', ticketId), { recursive: true });
+      const forge = mergedForge(branchHead, mergeCommit);
+      h.ctx.registries.forges.set('github', forge);
+      const r = await tickets.pruneBranches(HUMAN, h.projectId, { dryRun: false });
+      expect(r.kept).toContainEqual({ branch: BRANCH, reason: 'Local verification hold' });
+      expect(r.deleted).toEqual([]);
+    });
+
     it('--dry-run lists the squash-merged branch and deletes nothing', async () => {
       const { mergeCommit, branchHead } = await doneTicketWithBranch();
       const forge = mergedForge(branchHead, mergeCommit);

@@ -95,6 +95,10 @@ async function rebuildArchiveFromLandingTip(worktreePath: string, landingRef: st
 }
 
 export interface ArchiveThenMergeOpts {
+  local?: {
+    beforePush: () => Promise<void>;
+    finish: (archive: string | null) => Promise<never>;
+  };
   /** Absent only for standalone archive backfills. */
   authority?: { sha: string; verify(state: PrEvidence): void; advance(sha: string): void };
   /** The project's primary clone. Its own checkout (the landing branch) is never touched. */
@@ -325,7 +329,7 @@ export async function attemptArchiveThenMerge(opts: ArchiveThenMergeOpts): Promi
     // first, the push's own run evaluates that head. A rebase/archive push made while the PR is a
     // draft starts no run, so this transition is what begins one.
     let changedDraft = false;
-    if (forge.markPullRequestReady) {
+    if (!opts.local && forge.markPullRequestReady) {
       changedDraft = (await forge.markPullRequestReady(clonePath, prUrl)).changed;
     }
     if (changed) {
@@ -334,6 +338,7 @@ export async function attemptArchiveThenMerge(opts: ArchiveThenMergeOpts): Promi
       // worktree holds it. `--force-with-lease` checks against the `origin/<branch>` the fetch above
       // left current, exactly as it did when the scratch worktree was on the branch.
       if (authority) authority.verify(await forge.prState(clonePath, prUrl));
+      await opts.local?.beforePush();
       const lease = authority ? '--force-with-lease=refs/heads/' + branch + ':' + authority.sha : '--force-with-lease';
       const push = await git(['push', lease, 'origin', `HEAD:refs/heads/${branch}`], scratch.path, 120_000);
       if (!push.ok) throw new OcError('internal', `push of ${branch} failed: ${push.stderr.trim().slice(0, 300)}`, { branch });
@@ -347,6 +352,7 @@ export async function attemptArchiveThenMerge(opts: ArchiveThenMergeOpts): Promi
     }
     const state = await forge.prState(clonePath, prUrl);
     authority?.verify(state);
+    if (opts.local) return await opts.local.finish(archivedAs);
     // A rollup the forge reports for any head other than the one this landing produces is evidence
     // about a different commit, so it can never be a pass for this one: wait and re-read.
     if (state.headSha && state.headSha !== expectedHead) return { kind: 'checks_pending' };

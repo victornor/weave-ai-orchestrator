@@ -16,5 +16,5 @@
 
 ## 4. Operations and validation
 
-- [ ] 4.1 Document v1 contract, isolation, operator prerequisites, independent bootstrap, hold recovery and rollback without live changes.
+- [x] 4.1 Document v1 contract, isolation, operator prerequisites, independent bootstrap, hold recovery and rollback without live changes.
 - [ ] 4.2 Run strict OpenSpec validation, lint and local core and UI suites sequentially with capped workers and disk checks. Record separate outputs and any unverified external dependencies.

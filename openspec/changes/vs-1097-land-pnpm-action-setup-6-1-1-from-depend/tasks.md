@@ -5,4 +5,4 @@
 
 ## 2. Verify the candidate
 
-- [ ] 2.1 Verify the managed candidate with lint, typecheck, core tests and UI tests. Capture the results for review and link PR #32 in the managed PR description.
+- [x] 2.1 Verify the managed candidate with lint, typecheck, core tests and UI tests. Capture the results for review and link PR #32 in the managed PR description.

@@ -5,6 +5,6 @@
 
 ## 2. Verify reporting and admission
 
-- [ ] 2.1 Verify project saturation, stored role maximum with project headroom and mixed roles and projects. Assert the emitted project and counts.
-- [ ] 2.2 Verify warning timing across reminders and a reset with controlled time.
+- [x] 2.1 Verify project saturation, stored role maximum with project headroom and mixed roles and projects. Assert the emitted project and counts.
+- [x] 2.2 Verify warning timing across reminders and a reset with controlled time.
 - [ ] 2.3 Run tests and lint within the rip disk, serialization and worker limits recorded on the ticket.

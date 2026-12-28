@@ -7,4 +7,4 @@
 
 - [x] 2.1 Test a two-option, multi-input decision from worker ask through the owning weaver's wake and later lookup to validated answers returned to the worker.
 - [x] 2.2 Cover unauthorized callers and foreign decisions, unavailable decision IDs, secret and answer data redaction, and unchanged human/system approval boundaries.
-- [ ] 2.3 Run relevant tests, the full suites and lint before delivery.
+- [x] 2.3 Run relevant tests, the full suites and lint before delivery.

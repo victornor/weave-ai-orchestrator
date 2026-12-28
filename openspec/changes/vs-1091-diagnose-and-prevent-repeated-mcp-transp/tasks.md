@@ -13,4 +13,4 @@
 ## 3. Verify and document
 
 - [x] 3.1 Document sanitized attribution, recovery limits and reconciliation in operations guidance. Record before/after evidence and unverified client behavior on the ticket.
-- [ ] 3.2 Run strict OpenSpec validation, focused regressions, lint and project checks. Serialize heavy stages with /tmp/weave-rip-build-serial.lock, check >22 GiB before each, preserve 20 GiB, limit additional writes to 2 GiB and use at most two test workers.
+- [x] 3.2 Run strict OpenSpec validation, focused regressions, lint and project checks. Serialize heavy stages with /tmp/weave-rip-build-serial.lock, check >22 GiB before each, preserve 20 GiB, limit additional writes to 2 GiB and use at most two test workers.

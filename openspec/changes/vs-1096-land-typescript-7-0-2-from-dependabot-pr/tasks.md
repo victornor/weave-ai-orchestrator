@@ -6,5 +6,5 @@
 ## 2. Restore and verify strict checks
 
 - [x] 2.1 Capture the upgraded build diagnostics, configure Node declarations explicitly where required and resolve remaining compiler errors without suppressions, runtime changes or reduced coverage.
-- [ ] 2.2 Verify pnpm typecheck through UI, lint and separate core and UI suites under the same resource limits. Preserve both result blocks verbatim.
-- [ ] 2.3 Review the final diff and prepare one managed PR referencing #22 with the binding reason and verification evidence. Leave #22 untouched.
+- [x] 2.2 Verify pnpm typecheck through UI, lint and separate core and UI suites under the same resource limits. Preserve both result blocks verbatim.
+- [x] 2.3 Review the final diff and prepare one managed PR referencing #22 with the binding reason and verification evidence. Leave #22 untouched.

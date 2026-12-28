@@ -240,6 +240,7 @@ export interface DecisionCreateInput { ticketId?: string | null; projectId?: str
    */
   attachToTerminal?: boolean }
 export interface DecisionsService {
+  workerQuestionForm(agentId: string, id: string): (Pick<S.Decision, 'id' | 'ticketId' | 'kind' | 'status' | 'title' | 'context' | 'options' | 'allowFreeText' | 'recommendation'> & { inputs: Array<Omit<S.DecisionInput, 'secretName' | 'placeholder' | 'default'>> }) | null;
   create(actor: Actor, input: DecisionCreateInput): S.Decision;
   get(id: string): S.Decision;
   list(filter?: { status?: S.DecisionStatus[]; owner?: S.DecisionOwner; ticketId?: string; limit?: number }): S.Decision[];

@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { ASKABLE_DECISION_KINDS, DECISION_KINDS, OcError, ok } from '@weave-ai/shared';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { createDecisionsService } from '../../core/src/decisions/service.js';
 import { createApp } from '../src/app.js';
 import { capListResult, encodeMcpToolResult, MCP_LIST_RESULT_CAP } from '../src/mcp.js';
 import { runTokenSecret, signRunToken } from '../src/runtoken.js';
@@ -337,22 +338,75 @@ describe('MCP endpoint', () => {
     await client.close();
   });
 
-  it('answers a weaver-owned card with required input values and wakes the asker (VS-504)', async () => {
+  it('reads a worker decision on wake and later lookup, then answers it with exact keys', async () => {
     const { client, h } = await connect({ ...WORKER, agentKind: 'weaver', ticketId: null, agentId: 'ag_conductor' });
     const weaver = { kind: 'agent', id: 'ag_conductor' } as never;
+    h.runtime.services.decisions = createDecisionsService(h.runtime.ctx, () => h.runtime.services);
+    h.runtime.ctx.db.insert('agents', {
+      id: 'ag_worker', workspaceId: 'ws1', kind: 'worker', name: 'Worker', runtimeId: 'claude',
+      status: 'active', homePath: '/tmp/worker', spawnedBy: 'system',
+      createdAt: '2026-09-01T00:00:00.000Z', updatedAt: '2026-09-01T00:00:00.000Z',
+    });
     const d = h.runtime.services.decisions.create(weaver, {
-      kind: 'question', owner: 'weaver', title: 'Which handling?', askedByAgentId: 'ag_worker',
+      kind: 'question', title: 'Which handling?', context: 'Choose how to handle and deliver the guard.',
+      askedByAgentId: 'ag_worker',
+      options: [{ key: 'apply', label: 'Apply' }, { key: 'defer', label: 'Defer' }],
       inputs: [
         { key: 'guard_handling', label: 'Guard handling', type: 'single_choice', required: true, choices: [{ key: 'keep', label: 'Keep' }, { key: 'remove', label: 'Remove' }] },
         { key: 'delivery', label: 'Delivery', type: 'single_choice', required: true, choices: [{ key: 'separate', label: 'Separate' }, { key: 'inline', label: 'Inline' }] },
       ],
     });
-    const answer = await client.callTool({ name: 'weave_decision_answer', arguments: { id: d.id, inputs: { guard_handling: 'keep', delivery: 'separate' } } });
+    const read = async (name: string, args: Record<string, unknown> = {}) => {
+      const result = await client.callTool({ name, arguments: args });
+      return JSON.parse((result.content as Array<{ text: string }>)[0]!.text);
+    };
+    const queued = h.calls.find((c) => c.service === 'wake' && c.method === 'enqueue' && c.args[0] === 'ag_conductor');
+    expect(queued).toBeDefined();
+    h.impls.wake!['listForAgent'] = () => [wakeup(queued!.args[1] as Parameters<typeof wakeup>[0])];
+    const inbox = await read('weave_inbox');
+    const form = inbox.data.other[0].decision;
+    expect(form).toMatchObject({
+      id: d.id, title: d.title, context: d.context, status: 'open', options: d.options, inputs: d.inputs,
+    });
+    h.impls.wake!['listForAgent'] = () => [];
+    expect((await read('weave_decision_get', { id: d.id })).data).toEqual(form);
+
+    const approval = h.runtime.services.decisions.create(weaver, { kind: 'plan_approval', title: 'Approve?' });
+    expect((await read('weave_decision_get', { id: approval.id })).error.code).toBe('not_found');
+    expect((await read('weave_decision_get', { id: 'missing' })).error.code).toBe('not_found');
+
+    const secretAsk = h.runtime.services.decisions.create(weaver, {
+      kind: 'concern', title: 'Need credentials', askedByAgentId: 'ag_worker',
+      inputs: [{ key: 'credential', label: 'Credential', type: 'secret', required: true, secretName: 'RELAY_TOKEN' }],
+    });
+    expect((await read('weave_decision_get', { id: secretAsk.id })).data.inputs).toEqual([
+      { key: 'credential', label: 'Credential', type: 'secret', required: true },
+    ]);
+    expect(h.runtime.services.decisions.workerQuestionForm('ag_worker', d.id)).toBeNull();
+    const humanAsk = h.runtime.services.decisions.create(weaver, {
+      kind: 'question', title: 'Human question', askedByAgentId: 'ag_conductor',
+    });
+    expect((await read('weave_decision_get', { id: humanAsk.id })).error.code).toBe('not_found');
+    h.runtime.ctx.db.run(
+      'INSERT INTO workspaces (id, slug, name, ticket_prefix, status, root_path, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)',
+      ['foreign', 'foreign', 'Foreign', 'FOREIGN', 'active', '/tmp/foreign', d.createdAt, d.createdAt],
+    );
+    h.runtime.ctx.db.update('decisions', humanAsk.id, { workspaceId: 'foreign', owner: 'weaver', askedByAgentId: 'ag_worker' });
+    expect((await read('weave_decision_get', { id: humanAsk.id })).error.code).toBe('not_found');
+    const invalid = await read('weave_decision_answer', {
+      id: d.id, key: 'apply', inputs: { guard_handling: 'invalid' },
+    });
+    expect(invalid.error.code).toBe('validation');
+    expect(h.runtime.services.decisions.get(d.id).status).toBe('open');
+
+    const answer = await client.callTool({ name: 'weave_decision_answer', arguments: { id: d.id, key: 'apply', inputs: { guard_handling: 'keep', delivery: 'separate' } } });
     const payload = JSON.parse((answer.content as Array<{ text: string }>)[0]!.text);
     expect(payload.ok).toBe(true);
     expect(payload.data.answerInputs).toEqual({ guard_handling: 'keep', delivery: 'separate' });
     expect(h.runtime.services.decisions.get(d.id).answerInputs).toEqual({ guard_handling: 'keep', delivery: 'separate' });
-    const wake = h.calls.find((c) => c.service === 'wake' && c.method === 'enqueue');
+    const answered = (await read('weave_decision_get', { id: d.id })).data;
+    expect(answered).toEqual({ ...form, status: 'answered' });
+    const wake = h.calls.find((c) => c.service === 'wake' && c.method === 'enqueue' && c.args[0] === 'ag_worker');
     expect(wake?.args[0]).toBe('ag_worker');
     expect(wake?.args[1]).toMatchObject({ payload: { decisionId: d.id, answerInputs: { guard_handling: 'keep', delivery: 'separate' } } });
     await client.close();

@@ -1,6 +1,6 @@
 ## 1. Reproduce the stall
 
-- [ ] 1.1 Use a fake runtime and scratch database to fail a scheduled employee turn and schedule two daily reports and six four-hour checks. Record the pre-fix failing regression and identify the blocking gate from persisted run, agent, wake and queue states.
+- [x] 1.1 Use a fake runtime and scratch database to fail a scheduled employee turn and schedule two daily reports and six four-hour checks. Record the pre-fix failing regression and identify the blocking gate from persisted run, agent, wake and queue states.
 
 ## 2. Restore delivery
 

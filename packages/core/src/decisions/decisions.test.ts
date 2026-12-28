@@ -38,6 +38,17 @@ describe('decisions', () => {
   });
   afterEach(() => h.cleanup());
 
+  const otherProject = (): string => {
+    const id = newId();
+    const now = new Date().toISOString();
+    h.db.insert('projects', {
+      id, workspaceId: h.workspaceId, slug: 'beta', name: 'Beta', gitUrl: 'git@example.com:acme/beta.git',
+      defaultBranch: 'main', clonePath: `${h.root}/projects/beta`, maxWorkers: 4, worktreeProvider: 'git',
+      openspecEnabled: 1, policiesJson: {}, status: 'ready', createdAt: now, updatedAt: now,
+    });
+    return id;
+  };
+
   const ticket = (over = {}) => tickets.create(HUMAN, { kind: 'change', title: 'Add dark mode', projectId: h.projectId, assigneeRoleId: h.roleId, ...over });
 
   // VS-281: the weaver must now mark a review-carrying decision `looked` before its approving
@@ -272,17 +283,6 @@ describe('decisions', () => {
   // ticketless askable-kind decision its own bucket unless the caller passes an explicit
   // `correlationKey` on purpose.
   describe('a ticketless ask gets its own bucket (VS-727)', () => {
-    const otherProject = (): string => {
-      const id = newId();
-      const now = new Date().toISOString();
-      h.db.insert('projects', {
-        id, workspaceId: h.workspaceId, slug: 'beta', name: 'Beta', gitUrl: 'git@example.com:acme/beta.git',
-        defaultBranch: 'main', clonePath: `${h.root}/projects/beta`, maxWorkers: 4, worktreeProvider: 'git',
-        openspecEnabled: 1, policiesJson: {}, status: 'ready', createdAt: now, updatedAt: now,
-      });
-      return id;
-    };
-
     it('two ticketless questions naming different projects both stay open', () => {
       const beta = otherProject();
       const alpha = decisions.create(conductor(), { kind: 'question', title: 'Fernwood photo pricing', projectId: h.projectId });
@@ -1935,23 +1935,29 @@ describe('decisions', () => {
       h.db.insert('workspaces', { id, slug: `other-${id.slice(0, 6)}`, name: 'Other', ticketPrefix: 'OTH', rootPath: '/tmp/other', createdAt: '2026-09-12T00:00:00.000Z', updatedAt: '2026-09-12T00:00:00.000Z' });
       return id;
     };
-    const message = (over: Partial<{ workspaceId: string; direction: 'inbound' | 'outbound'; authorKind: string; body: string }> = {}) => {
+    const message = (over: Partial<{ workspaceId: string; direction: 'inbound' | 'outbound'; authorKind: string; body: string; linked: string; createdAt: string }> = {}) => {
       const channelId = newId();
       h.db.insert('channels', { id: channelId, workspaceId: over.workspaceId ?? h.workspaceId, kind: channelId, configJson: {}, status: 'active' });
       const threadId = newId();
       h.db.insert('channel_threads', { id: threadId, channelId, agentId: h.conductorId, createdAt: '2026-09-12T00:00:00.000Z' });
       const id = newId();
+      const replyToMessageId = over.linked ? newId() : null;
+      if (replyToMessageId) h.db.insert('thread_messages', {
+        id: replyToMessageId, threadId, direction: 'outbound', authorKind: 'agent', authorId: h.conductorId,
+        body: `Question [decision:${over.linked}]`, createdAt: new Date().toISOString(),
+      });
       h.db.insert('thread_messages', {
+        replyToMessageId,
         id, threadId, direction: over.direction ?? 'inbound', authorKind: over.authorKind ?? 'human', authorId: 'victor',
-        body: over.body ?? 'go with sqlite', createdAt: '2026-09-12T00:00:01.000Z',
+        body: over.body ?? 'go with sqlite', createdAt: over.createdAt ?? new Date().toISOString(),
       });
       return id;
     };
 
     it('stores the words verbatim, marking the weaver as writer and the human as author, linked to the message', async () => {
       const d = askedByWeaver();
-      const msg = message({ body: 'go with sqlite, and keep the tests' });
-      const answered = await decisions.answer(WEAVER(), d.id, { text: 'go with sqlite, and keep the tests', relayFromMessageId: msg });
+      const msg = message({ linked: d.id, body: 'go with sqlite, and keep the tests' });
+      const answered = await decisions.answer(WEAVER(), d.id, { relayFromMessageId: msg });
       expect(answered.status).toBe('answered');
       expect(answered.answerText).toBe('go with sqlite, and keep the tests');
       expect(answered.answeredByKind).toBe('agent');
@@ -1962,9 +1968,9 @@ describe('decisions', () => {
 
     it('stores a mapped option key alongside the verbatim words', async () => {
       const d = askedByWeaver();
-      const answered = await decisions.answer(WEAVER(), d.id, { key: 'sqlite', text: 'yes, sqlite please', relayFromMessageId: message() });
+      const answered = await decisions.answer(WEAVER(), d.id, { key: 'sqlite', text: 'SQLite', relayFromMessageId: message({ linked: d.id, body: 'SQLite' }) });
       expect(answered.answerKey).toBe('sqlite');
-      expect(answered.answerText).toBe('yes, sqlite please');
+      expect(answered.answerText).toBe('SQLite');
     });
 
     it('leaves a direct answer carrying no relay provenance', async () => {
@@ -1975,9 +1981,81 @@ describe('decisions', () => {
       expect(answered.relayedFromMessageId).toBeNull();
     });
 
+    it('rejects unrelated, stale, blank, altered and unsupported relays without writing', async () => {
+      const d = askedByWeaver();
+      const linked = d.id;
+      for (const attempt of [
+        { relayFromMessageId: message() },
+        { relayFromMessageId: message({ linked: newId() }) },
+        { relayFromMessageId: message({ linked, body: '[decision:other] no' }) },
+        { relayFromMessageId: message({ body: `[decision:${linked}]  ` }) },
+        { relayFromMessageId: message({ createdAt: '2000-01-01T00:00:00.000Z', body: `[decision:${linked}] yes` }) },
+        { relayFromMessageId: message({ linked }), text: 'different' },
+        { relayFromMessageId: message({ linked, body: 'No SQLite' }), key: 'sqlite' },
+        { relayFromMessageId: message({ linked }), inputs: { injected: 'yes' } },
+      ]) await expect(decisions.answer(WEAVER(), linked, attempt)).rejects.toMatchObject({ code: 'validation' });
+      expect(decisions.get(linked)).toEqual(d);
+    });
+
+    it('rejects a conflicting project or a thread belonging to a different agent', async () => {
+      const d = decisions.create(WEAVER(), { kind: 'question', title: 'Scoped', projectId: h.projectId });
+      const msg = message({ linked: d.id });
+      h.db.update('thread_messages', msg, { projectId: otherProject() });
+      await expect(decisions.answer(WEAVER(), d.id, { relayFromMessageId: msg })).rejects.toMatchObject({ code: 'validation' });
+      h.db.update('thread_messages', msg, { projectId: d.projectId });
+      h.db.run('UPDATE channel_threads SET agent_id = ? WHERE id = (SELECT thread_id FROM thread_messages WHERE id = ?)', ['other', msg]);
+      await expect(decisions.answer(WEAVER(), d.id, { relayFromMessageId: msg })).rejects.toMatchObject({ code: 'validation' });
+      expect(decisions.get(d.id)).toEqual(d);
+    });
+
+    it('keeps approval and secret paths closed even in core', async () => {
+      for (const d of [
+        decisions.create(WEAVER(), { kind: 'approval', title: 'Proceed?', owner: 'human' }),
+        decisions.create(WEAVER(), { kind: 'question', title: 'Credential', inputs: [{ key: 'token', label: 'Token', type: 'secret', secretName: 'TEST_TOKEN' }] }),
+      ]) {
+        await expect(decisions.answer(WEAVER(), d.id, { relayFromMessageId: message({ linked: d.id }) })).rejects.toMatchObject({ code: 'forbidden' });
+        expect(decisions.get(d.id)).toEqual(d);
+      }
+    });
+
+    it('keeps provider refusal and incomplete agreement pending until explicit confirmation (VS-1054)', async () => {
+      const d = decisions.create(WEAVER(), { kind: 'question', title: 'Provider evidence', askedByAgentId: h.conductorId,
+        inputs: [{ key: 'confirmation', label: 'Explanation and eligible product', type: 'multiline', required: true }] });
+      const body = '  Skip contacting them.\nFind alternatives.  ';
+      const msg = message({ linked: d.id, body });
+      for (let i = 0; i < 2; i++) {
+        const pending = await decisions.answer(WEAVER(), d.id, { relayFromMessageId: msg, remember: true });
+        expect(pending).toMatchObject({ status: 'open', answerInputs: null, answerKey: null, answerText: null,
+          responses: [{ messageId: msg, body, recordedBy: h.conductorId }] });
+      }
+      await decisions.answer(WEAVER(), d.id, { relayFromMessageId: message({ body: `[decision:${d.id}] fine` }) });
+      expect(decisions.get(d.id).responses).toHaveLength(2);
+      expect(knowledge.appendDecision).not.toHaveBeenCalled();
+      expect(wake.calls.some(c => c.input.source === 'decision_answered')).toBe(false);
+      expect(h.events.some(e => e.type === 'decision.answered')).toBe(false);
+      const inputs = { confirmation: 'Example explanation, product A' };
+      const done = await decisions.answer(HUMAN, d.id, { inputs });
+      expect(done).toMatchObject({ status: 'answered', answerInputs: inputs, relayedFromMessageId: null });
+      expect(decisions.get(d.id).responses).toHaveLength(2);
+    });
+
+    it('preserves a rejected audience split through explicit dismissal (VS-1076)', async () => {
+      const d = decisions.create(WEAVER(), { kind: 'question', title: 'Periods', askedByAgentId: h.conductorId,
+        inputs: ['fans', 'subs'].map(key => ({ key, label: key, type: 'single_choice' as const, required: true,
+          choices: [{ key: 'day', label: 'Day', recommended: true }, { key: 'week', label: 'Week' }] })) });
+      const body = 'Neither split works. Both groups are fans.';
+      const relayFromMessageId = message({ linked: d.id, body });
+      const pending = await decisions.answer(WEAVER(), d.id, { relayFromMessageId });
+      expect(pending).toMatchObject({ status: 'open', answerInputs: null, answerKey: null, responses: [{ body }] });
+      decisions.dismiss(HUMAN, d.id, 'No split');
+      expect(decisions.get(d.id)).toMatchObject({ status: 'withdrawn', answerText: 'No split', responses: [{ body }] });
+      expect(wake.calls.find(c => c.input.source === 'decision_answered')?.input.payload).toMatchObject({ dismissed: true });
+      await expect(decisions.answer(WEAVER(), d.id, { relayFromMessageId })).rejects.toMatchObject({ code: 'wrong_status' });
+    });
+
     it('wakes the asker and emits decision.answered', async () => {
       const d = askedByWeaver();
-      const msg = message();
+      const msg = message({ linked: d.id });
       await decisions.answer(WEAVER(), d.id, { text: 'go with sqlite', relayFromMessageId: msg });
       await new Promise((r) => setImmediate(r));
       const w = wake.calls.find((c) => c.input.source === 'decision_answered');
@@ -1988,7 +2066,7 @@ describe('decisions', () => {
 
     it('refuses an option key the decision does not offer', async () => {
       const d = askedByWeaver();
-      await expect(decisions.answer(WEAVER(), d.id, { key: 'nope', relayFromMessageId: message() })).rejects.toMatchObject({ code: 'validation' });
+      await expect(decisions.answer(WEAVER(), d.id, { key: 'nope', relayFromMessageId: message({ linked: d.id }) })).rejects.toMatchObject({ code: 'validation' });
       expect(decisions.get(d.id).status).toBe('open');
     });
 

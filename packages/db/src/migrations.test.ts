@@ -57,6 +57,18 @@ describe('migrations', () => {
 
   const columns = (db: Db): string[] => db.all<{ name: string }>('PRAGMA table_info(tickets)').map((c) => c.name);
 
+  it('adds empty response history without changing existing decisions', () => {
+    const db = new Db(join(dir, 'responses.sqlite'));
+    db.migrate('0071_employee_ticket_proposals.sql');
+    seedTicket(db, { workspace: 'ws', ticket: 'ticket' });
+    db.run(`INSERT INTO decisions (id, workspace_id, ticket_id, kind, owner, title, status, created_at)
+            VALUES ('d', 'ws', 'ticket', 'question', 'human', 'Which?', 'open', 't0')`);
+    db.migrate();
+    expect(db.all('SELECT * FROM decision_responses')).toEqual([]);
+    expect(db.get('SELECT status FROM decisions WHERE id = ?', ['d'])).toEqual({ status: 'open' });
+    db.close();
+  });
+
   it('gives tickets the merge queue columns and an index over them', () => {
     const db = openDb(join(dir, 'a.sqlite'));
     expect(columns(db)).toEqual(expect.arrayContaining(['merge_queued_at', 'merge_started_at']));

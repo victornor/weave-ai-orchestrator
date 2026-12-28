@@ -1,6 +1,6 @@
 ## 1. Verify and apply the compiler update
 
-- [ ] 1.1 Recheck #22 author, base, head, full diff and main for duplicate delivery. Verify applicable pins and compiler and platform package provenance against npm.
+- [x] 1.1 Recheck #22 author, base, head, full diff and main for duplicate delivery. Verify applicable pins and compiler and platform package provenance against npm.
 - [ ] 1.2 Apply only the root and UI TypeScript ranges and corresponding lock changes. Under the design's resource limits verify frozen installation and 7.0.2 in both contexts.
 
 ## 2. Restore and verify strict checks

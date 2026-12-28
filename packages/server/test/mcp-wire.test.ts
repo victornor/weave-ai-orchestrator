@@ -27,7 +27,7 @@ vi.mock('@weave-ai/core', async (original) => {
   };
 });
 
-async function matrix(drop = false, beforeDispatch?: (closed: Promise<unknown>) => Promise<void>) {
+async function matrix(drop: 'first' | 'both' | undefined = undefined, beforeDispatch?: (closed: Promise<unknown>) => Promise<void>) {
   record.mockClear();
   const fixtures = ['ws1', 'ws2'].map(workspaceId => makeHarness({ listener: 'loopback', workspaceId }));
   for (const h of fixtures) {
@@ -57,7 +57,7 @@ async function matrix(drop = false, beforeDispatch?: (closed: Promise<unknown>) 
       if (env.outgoing.destroyed) return new Response(null, { status: 204 });
     }
     const response = await app.fetch(req, env as never);
-    if (drop && req.url.endsWith(runIds[0]!)) env.outgoing.destroy();
+    if (drop === 'both' || (drop === 'first' && req.url.endsWith(runIds[0]!))) env.outgoing.destroy();
     return response;
   } });
   server.listen(0, '127.0.0.1');
@@ -112,7 +112,7 @@ it.runIf(process.env.MCP_WALL_CLOCK)('samples warm and staggered clients across 
 }, 60000);
 
 it('correlates a lost checkout reply with one persisted effect during another successful call', async () => {
-  const m = await matrix(true);
+  const m = await matrix('first');
   try {
     await Promise.all([
       expect(m.round(0, true)).rejects.toMatchObject({ code: 'ECONNRESET' }),
@@ -138,7 +138,7 @@ it('separates client cancellation, a call deadline and a shared server pause', a
   let waiting = 0;
   let closedCount = 0;
   const cancelled = Promise.withResolvers<void>();
-  const m = await matrix(false, async closed => {
+  const m = await matrix(undefined, async closed => {
     void closed.then(() => { if (++closedCount === 3) cancelled.resolve(); });
     if (++waiting === 4) allStarted.resolve();
     await paused.promise;
@@ -160,4 +160,35 @@ it('separates client cancellation, a call deadline and a shared server pause', a
     await survivor;
     expect(record.mock.calls.filter(([e]) => e.outcome === 'finished')).toHaveLength(1);
   } finally { paused.resolve(); await m.close(); }
+});
+
+it('attributes a shared loss across two runs independently of client wall time', async () => {
+  const arrived = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const closes: Promise<unknown>[] = [];
+  let count = 0;
+  const m = await matrix('both', async closed => {
+    closes.push(closed);
+    if (++count === 2) arrived.resolve();
+    await resume.promise;
+  });
+  try {
+    const started = performance.now();
+    const results = Promise.allSettled([m.round(0, true), m.round(1, true)]);
+    await arrived.promise;
+    expect(record.mock.calls).toHaveLength(0);
+    const heldMs = performance.now() - started;
+    resume.resolve();
+    const outcomes = await results;
+    await Promise.all(closes);
+    expect(outcomes).toMatchObject([{ status: 'rejected' }, { status: 'rejected' }]);
+    const wallMs = performance.now() - started;
+    const losses = record.mock.calls.map(([e]) => e).filter(e => e.outcome === 'premature_close');
+    expect(losses.map(e => e.runId).sort()).toEqual([...m.runIds].sort());
+    for (const loss of losses) {
+      expect(loss.handlerMs).toBeLessThanOrEqual(loss.elapsedMs + 1);
+      expect(loss.elapsedMs).toBeLessThanOrEqual(Math.ceil(wallMs - heldMs));
+    }
+    for (const h of m.fixtures) expect(h.db.all('SELECT id FROM effects')).toEqual([{ id: 1 }]);
+  } finally { resume.resolve(); await m.close(); }
 });

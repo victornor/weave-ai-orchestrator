@@ -826,6 +826,34 @@ for the original checkout, PR, decision, wake or knowledge revision. Never
 infer rollback from missing logs. If a write may still complete or cannot be
 verified, report the unknown outcome without resubmitting.
 
+#### Capture and verify an intermittent MCP interruption
+
+1. For a naturally occurring failure, record UTC client start and end if
+   available, runtime and build, opaque run ID, core tool name, transport
+   class, and whether the client reused a connection. Record displayed tool
+   duration separately from wall time. Leave missing observations unknown.
+   Never attach a raw transcript or infer call start from a displayed duration.
+2. Within an authorized debug capture window, pair ingress and terminal
+   records by request ID. Keep only the allowlisted fields above and stage
+   timings. `dispatchOffsetMs` measures route entry to handler invocation,
+   `handlerMs` measures the handler through its return, and `elapsedMs`
+   includes subsequent preparation and HTTP work at the terminal event.
+   Batch requests omit per-handler attribution. `firstTurnMs` is one
+   scheduling sample from ingress to the next immediate callback when it
+   runs before completion. It cannot detect a stall before ingress.
+3. Compare overlapping runs with unrelated start times and a healthy control.
+   Look for a common wall-clock interruption across connections, a common
+   client age across staggered starts or a common per-call deadline. A gap
+   before ingress can also mean missing debug records. A finished response
+   can still be lost downstream. Check authoritative effects separately.
+4. Verify the capture on isolated loopback fixtures in
+   `packages/server/test/mcp-wire.test.ts`. Set `MCP_WALL_CLOCK=1` for the
+   46-second baseline. Confirm distinct IDs, one terminal event per request,
+   no payloads, and exactly one SQLite effect per interrupted checkout.
+   Compare a failing and healthy trace before selecting a preventive fix.
+   The built-in HTTP client classifies broken replies locally. External
+   clients such as Codex own their transport and may report less detail.
+
 ### Workers stall or pile up
 
 ```bash

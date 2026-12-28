@@ -58,15 +58,26 @@ function requestTrace(runId: string, wire?: Wire, version?: string) {
   let stage = 'request';
   let tool: string | undefined;
   let calls = 0;
+  let dispatchAt: number | undefined;
+  let handlerMs: number | undefined;
+  let firstTurnMs: number | undefined;
   function record(outcome: string, status?: number) {
-    const fields = { requestId, runId, version, runAgeMs, daemonAgeMs, seenMcpSocket, stage, tool, outcome, status, elapsedMs: Math.round(performance.now() - started) };
+    const fields = {
+      requestId, runId, version, runAgeMs, daemonAgeMs, seenMcpSocket, stage, tool, outcome, status,
+      elapsedMs: Math.round(performance.now() - started), firstTurnMs, handlerMs,
+      dispatchOffsetMs: dispatchAt === undefined ? undefined : Math.round(dispatchAt - started),
+    };
     if (outcome === 'ingress' || outcome === 'finished' || outcome === 'prepared' || outcome === 'handled_error') log.debug(fields, 'MCP request');
     else log.warn(fields, 'MCP request');
   }
   const res = wire?.outgoing;
   if (res) {
     record('ingress');
+    // A single scheduling sample, only available for requests spanning the next turn.
+    const sample = setImmediate(() => { firstTurnMs = Math.round(performance.now() - started); });
+    sample.unref();
     const terminal = () => {
+      clearImmediate(sample);
       res.off('finish', terminal);
       res.off('close', terminal);
       record(res.writableFinished ? 'finished' : 'premature_close', res.headersSent ? res.statusCode : undefined);
@@ -82,10 +93,16 @@ function requestTrace(runId: string, wire?: Wire, version?: string) {
     dispatch(name: string) {
       // A batch can have several concurrent handlers. Avoid attributing its abort to one tool.
       calls++;
+      dispatchAt = calls === 1 ? performance.now() : undefined;
+      handlerMs = undefined;
       tool = calls > 1 ? 'batch' : coreNames.has(name) ? name : 'unknown';
       stage = calls > 1 ? 'batch' : 'dispatch';
     },
-    encoding() { if (calls === 1) stage = 'encoding'; },
+    encoding() {
+      if (dispatchAt === undefined) return;
+      handlerMs = Math.round(performance.now() - dispatchAt);
+      stage = 'encoding';
+    },
     prepared() { if (calls === 1) stage = 'result'; },
   };
 }

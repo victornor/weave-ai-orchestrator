@@ -1163,11 +1163,15 @@ export const TOOLS: ToolDef[] = [
     input: z.object({
       id: z.string().min(1), key: z.string().optional(), text: z.string().optional(), remember: z.boolean().optional(),
       inputs: z.record(z.string(), z.union([z.string(), z.array(z.string())])).optional(),
+      reuseSecretKeys: z.array(z.string().min(1)).min(1).optional(),
       relayMessageId: z.string().min(1).optional(),
     }),
-    description: 'Answer a decision you own. For a decision carrying inputs, pass `inputs` as a map keyed by input key with string or string-array values; required fields and declared choices are validated, and the worker receives the recorded `answerInputs` map. A human-owned `question`, `concern` or `gate_finding` may instead be recorded from the human\'s own words: pass `relayMessageId` naming the inbound human thread message the answer came from, and their words are kept verbatim, marked as relayed, and linked to that message. A plan, merge, hire, discard, retry or action approval is never recordable this way — however the human phrased it in chat, it still needs their own tap.',
+    description: 'Answer a decision you own. For a decision carrying inputs, pass `inputs` as a map keyed by input key with string or string-array values; required fields and declared choices are validated, and the worker receives the recorded `answerInputs` map. For a worker question you own, pass reuseSecretKeys as a list of declared secret input keys already bound to the worker. Use inputs only for non-secret fields alongside reuse. Never pass a credential or put its name in inputs to request reuse. A human-owned `question`, `concern` or `gate_finding` may instead be recorded from the human\'s own words: pass `relayMessageId` naming the inbound human thread message the answer came from, and their words are kept verbatim, marked as relayed, and linked to that message. A plan, merge, hire, discard, retry or action approval is never recordable this way — however the human phrased it in chat, it still needs their own tap.',
     handler: async (ctx, i) => {
       const d = svc(ctx).decisions.get(i.id);
+      if (i.reuseSecretKeys && (i.relayMessageId || d.owner !== 'weaver' || d.kind !== 'question')) {
+        throw new OcError('forbidden', 'secret reuse requires a direct answer to a weaver-owned worker question');
+      }
       if (d.owner !== 'weaver') {
         // VS-310: only a kind an agent may raise can be recorded from the human's message. Every
         // approval keeps the same forbidden answer it has always had, whatever the human wrote.
@@ -1177,7 +1181,7 @@ export const TOOLS: ToolDef[] = [
         return svc(ctx).decisions.answer(ctx.actor, i.id, { key: i.key, text: i.text, remember: i.remember, relayFromMessageId: i.relayMessageId });
       }
       if (i.relayMessageId) throw new OcError('validation', `decision ${i.id} is yours to answer directly; a relay names a message from the human`);
-      return svc(ctx).decisions.answer(ctx.actor, i.id, { key: i.key, text: i.text, remember: i.remember, inputs: i.inputs });
+      return svc(ctx).decisions.answer(ctx.actor, i.id, { key: i.key, text: i.text, remember: i.remember, inputs: i.inputs, reuseSecretKeys: i.reuseSecretKeys });
     },
   },
   {

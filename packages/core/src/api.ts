@@ -252,7 +252,7 @@ export interface DecisionsService {
    * caller must be the workspace weaver, the decision must be human-owned, and the message must be an
    * inbound human message in this workspace's thread.
    */
-  answer(actor: Actor, id: string, answer: { key?: string; text?: string; remember?: boolean; inputs?: S.DecisionAnswerInputs; overrideHold?: boolean; overrideReason?: string; relayFromMessageId?: string; dictated?: boolean }): Promise<S.Decision>;
+  answer(actor: Actor, id: string, answer: { key?: string; text?: string; remember?: boolean; inputs?: S.DecisionAnswerInputs; reuseSecretKeys?: string[]; overrideHold?: boolean; overrideReason?: string; relayFromMessageId?: string; dictated?: boolean }): Promise<S.Decision>;
   /**
    * Asserted conductor review of a plan/merge/action card (VS-223). Actor must be the workspace
    * conductor. `reviewedHead` (VS-365) is the head the mark was made against, recorded so a held
@@ -1043,6 +1043,8 @@ export interface PullRequestsService {
 export interface SecretsService {
   put(actor: Actor, input: { name: string; envVarName?: string; scope?: S.SecretScope; scopeId?: string | null }, value: string): S.WorkspaceSecret;
   list(): S.WorkspaceSecret[];
+  /** Workspace-local registration and encrypted presence only. */
+  metadata(name: string): S.WorkspaceSecret | null;
   /** Is this name registered at all — what `roles.setSecrets` checks before accepting a list. */
   has(name: string): boolean;
   /** Daemon-only. Do not expose through a route, a tool or an event. */

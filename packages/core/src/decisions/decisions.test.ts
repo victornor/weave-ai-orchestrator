@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createSecretStore } from '../secrets/index.js';
 import { newId } from '@weave-ai/db';
 import { makeHarness, fakeWake, type TestHarness } from '../testing/context.js';
 import { createTicketsService } from '../tickets/service.js';
@@ -44,6 +45,99 @@ describe('decisions', () => {
   // normal production path.
   const conductor = (): Actor => ({ kind: 'agent', id: h.conductorId, runId: 'run-conductor' });
   const markLooked = (id: string, note = 'reviewed the work') => decisions.review(conductor(), id, { status: 'looked', note });
+
+  describe('existing secret handoff', () => {
+    const name = 'HANDOFF_TEST_KEY';
+    const value = 'synthetic-handoff-value';
+    const answer = { inputs: { region: 'west' }, reuseSecretKeys: ['token'] };
+    function setup(scope: 'workspace' | 'project' | 'role' = 'workspace') {
+      const t = ticket();
+      const worker = h.addWorker(t.id);
+      h.services.secrets!.put(HUMAN, { name, scope, scopeId: scope === 'role' ? h.roleId : scope === 'project' ? h.projectId : null }, value);
+      h.db.update('roles', h.roleId, { secretsJson: [name] });
+      return decisions.create({ kind: 'agent', id: worker }, {
+        ticketId: t.id, askedByAgentId: worker, kind: 'question', title: 'Handoff',
+        inputs: [
+          { key: 'token', label: 'Token', type: 'secret', required: true, secretName: name },
+          { key: 'other', label: 'Other', type: 'secret', secretName: 'OTHER_TEST_KEY' },
+          { key: 'region', label: 'Region', type: 'text', required: true },
+        ],
+      });
+    }
+    const wakes = () => wake.calls.filter(call => call.input.source === 'decision_answered');
+
+    it.each(['workspace', 'project', 'role'] as const)('records only the name with a matching %s grant', async scope => {
+      const logger = h.ctx.log('decision');
+      const warn = vi.spyOn(logger, 'warn');
+      const error = vi.spyOn(logger, 'error');
+      vi.spyOn(h.ctx, 'log').mockReturnValue(logger);
+      decisions = createDecisionsService(h.ctx, h.deps);
+      const d = setup(scope);
+      const read = vi.spyOn(h.services.secrets!, 'value');
+      const write = vi.spyOn(h.services.secrets!, 'put');
+      const result = await decisions.answer(conductor(), d.id, answer);
+      const expected = { token: name, region: 'west' };
+      expect(result.answerInputs).toEqual(expected);
+      expect(decisions.get(d.id).answerInputs).toEqual(expected);
+      expect(wakes()).toMatchObject([{ agentId: d.askedByAgentId, input: { payload: { answerInputs: expected } } }]);
+      await expect(decisions.answer(conductor(), d.id, answer)).rejects.toMatchObject({ code: 'wrong_status' });
+      expect(wakes()).toHaveLength(1);
+      expect(read).not.toHaveBeenCalled();
+      expect(write).not.toHaveBeenCalled();
+      expect(h.db.get('SELECT secrets_json FROM roles WHERE id = ?', [h.roleId])).toEqual({ secrets: [name] });
+      await new Promise(resolve => setImmediate(resolve));
+      expect(JSON.stringify([result, wakes(), warn.mock.calls, error.mock.calls, h.events, h.db.all('SELECT * FROM activity'), h.db.all('SELECT * FROM decisions')])).not.toContain(value);
+    });
+
+    it.each(['revoked', 'registration', 'host only', 'workspace', 'project', 'role', 'reassigned', 'retired'])('fails closed for %s', async reason => {
+      const d = setup();
+      if (reason === 'revoked') h.db.update('roles', h.roleId, { secretsJson: [] });
+      if (reason === 'registration') h.db.run('DELETE FROM secrets');
+      if (reason === 'host only') {
+        vi.stubEnv(name, value);
+        createSecretStore(h.ctx.paths).clear(name);
+      }
+      if (reason === 'workspace') h.db.run('UPDATE secrets SET workspace_id = ?', ['elsewhere']);
+      if (reason === 'project' || reason === 'role') h.db.run('UPDATE secrets SET scope = ?, scope_id = ?', [reason, 'elsewhere']);
+      if (reason === 'reassigned') h.db.update('tickets', d.ticketId!, { workerId: null });
+      if (reason === 'retired') h.db.update('agents', d.askedByAgentId!, { retiredAt: new Date().toISOString() });
+      try {
+        await expect(decisions.answer(conductor(), d.id, answer)).rejects.toMatchObject({ message: 'secret binding unavailable' });
+        expect(decisions.get(d.id).status).toBe('open');
+        expect(wakes()).toEqual([]);
+        expect(h.db.get('SELECT secrets_json FROM roles WHERE id = ?', [h.roleId])).toEqual({ secrets: reason === 'revoked' ? [] : [name] });
+      } finally { vi.unstubAllEnvs(); }
+    });
+
+    it('refuses incomplete or mixed answers without partial settlement', async () => {
+      const d = setup();
+      for (const reuseSecretKeys of [undefined, [], ['region'], ['missing'], ['token', 'token'], ['token', 'other']]) {
+        await expect(decisions.answer(conductor(), d.id, { ...answer, reuseSecretKeys })).rejects.toThrow();
+      }
+      await expect(decisions.answer(conductor(), d.id, { reuseSecretKeys: ['token'] })).rejects.toThrow(/required/);
+      for (const key of ['token', 'other']) {
+        await expect(decisions.answer(conductor(), d.id, { ...answer, inputs: { region: 'west', [key]: value } })).rejects.toThrow(/^invalid secret reuse selection$/);
+      }
+      expect(h.services.secrets!.list().map(s => s.name)).toEqual([name]);
+      expect(h.services.secrets!.value(name)).toBe(value);
+      expect(decisions.get(d.id).status).toBe('open');
+      expect(wakes()).toEqual([]);
+    });
+
+    it('rejects unauthorized actors, relays, human decisions and approvals', async () => {
+      const d = setup();
+      for (const actor of [HUMAN, AGENT, SYSTEM]) {
+        await expect(decisions.answer(actor, d.id, answer)).rejects.toMatchObject({ code: 'forbidden' });
+      }
+      await expect(decisions.answer(conductor(), d.id, { ...answer, relayFromMessageId: 'message' })).rejects.toMatchObject({ code: 'forbidden' });
+      h.db.update('decisions', d.id, { owner: 'human' });
+      await expect(decisions.answer(conductor(), d.id, answer)).rejects.toMatchObject({ code: 'forbidden' });
+      h.db.update('decisions', d.id, { kind: 'plan_approval', owner: 'weaver' });
+      await expect(decisions.answer(conductor(), d.id, { ...answer, key: 'approve' })).rejects.toMatchObject({ code: 'forbidden' });
+      expect(decisions.get(d.id).status).toBe('open');
+      expect(wakes()).toEqual([]);
+    });
+  });
 
   it('keeps one open decision per ticket and correlation key, superseding the older one', async () => {
     const t = ticket();

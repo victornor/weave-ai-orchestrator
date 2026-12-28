@@ -553,18 +553,57 @@ export function createDecisionsService(ctx: WorkspaceContext, deps: () => CoreSe
     wake(conductorId(), 'decision_answered', `discard ${approved ? 'approved' : 'declined'}`, { decisionId: d.id, ticketId, answer: key });
   }
 
+  // Resolve only the declared names. Neither host variables nor registration alone grant access.
+  function resolveReuse(actor: Actor, d: Decision, keys: string[], supplied: DecisionAnswerInputs): Map<string, string> {
+    if (actor.kind !== 'agent' || !actor.id || actor.id !== conductorId() || d.owner !== 'weaver' || d.kind !== 'question') {
+      throw new OcError('forbidden', 'secret reuse requires a weaver-owned worker question');
+    }
+    const invalid = () => new OcError('validation', 'invalid secret reuse selection');
+    const unavailable = () => new OcError('validation', 'secret binding unavailable');
+    if (!Array.isArray(keys) || !keys.length || new Set(keys).size !== keys.length) throw invalid();
+    const declared = new Map(d.inputs.map(input => [input.key, input]));
+    if (Object.keys(supplied).some(key => declared.get(key)?.type === 'secret')) throw invalid();
+    const selected = new Map<string, string>();
+    for (const key of keys) {
+      const field = declared.get(key);
+      if (field?.type !== 'secret' || !field.secretName) throw invalid();
+      selected.set(key, field.secretName);
+    }
+
+    if (!d.projectId || !d.ticketId || !d.askedByAgentId || !askedByWorker(d.askedByAgentId)) throw unavailable();
+    const role = db.get<{ id: string; secrets: string[] }>(`
+      SELECT r.id, r.secrets_json FROM agents a
+      JOIN tickets t ON t.id = a.ticket_id AND t.worker_id = a.id
+      JOIN roles r ON r.id = a.role_id AND r.id = t.assignee_role_id
+      WHERE a.id = ? AND t.id = ? AND a.retired_at IS NULL AND a.status <> 'retired'
+        AND a.workspace_id = ? AND t.workspace_id = a.workspace_id AND r.workspace_id = a.workspace_id
+        AND a.project_id = ? AND t.project_id = a.project_id AND r.project_id = a.project_id
+    `, [d.askedByAgentId, d.ticketId, ws, d.projectId]);
+    if (!role || !Array.isArray(role.secrets) || [...selected.values()].some(name => !role.secrets.includes(name))) throw unavailable();
+    for (const name of selected.values()) {
+      const secret = deps().secrets.metadata(name);
+      if (!secret?.hasValue || !(
+        (secret.scope === 'workspace' && secret.scopeId === null) ||
+        (secret.scope === 'project' && secret.scopeId === d.projectId) ||
+        (secret.scope === 'role' && secret.scopeId === role.id)
+      )) throw unavailable();
+    }
+    return selected;
+  }
+
   /**
    * The values a card collected, checked against what the decision actually asked for. Returns the
    * map to record — empty optional inputs dropped, and every `secret` still holding its raw value,
    * which `settleSecrets` replaces with the name before anything is written.
    */
-  function validateAnswerInputs(d: Decision, supplied: DecisionAnswerInputs): DecisionAnswerInputs {
+  function validateAnswerInputs(d: Decision, supplied: DecisionAnswerInputs, reused?: Map<string, string>): DecisionAnswerInputs {
     const declared = new Map((d.inputs ?? []).map((i) => [i.key, i]));
     for (const key of Object.keys(supplied)) {
       if (!declared.has(key)) throw new OcError('validation', `decision ${d.id} has no input "${key}"`, { inputs: [...declared.keys()] });
     }
     const out: DecisionAnswerInputs = {};
     for (const input of declared.values()) {
+      if (reused?.has(input.key)) continue;
       const raw = supplied[input.key];
       const empty = raw === undefined || raw === null || (typeof raw === 'string' && raw.trim() === '') || (Array.isArray(raw) && raw.length === 0);
       if (empty) {
@@ -654,13 +693,17 @@ export function createDecisionsService(ctx: WorkspaceContext, deps: () => CoreSe
   async function answer(
     actor: Actor,
     id: string,
-    ans: { key?: string; text?: string; remember?: boolean; inputs?: DecisionAnswerInputs; overrideHold?: boolean; overrideReason?: string; relayFromMessageId?: string; dictated?: boolean },
+    ans: { key?: string; text?: string; remember?: boolean; inputs?: DecisionAnswerInputs; reuseSecretKeys?: string[]; overrideHold?: boolean; overrideReason?: string; relayFromMessageId?: string; dictated?: boolean },
   ): Promise<Decision> {
     const d = get(id);
     if (d.status !== 'open') {
       const supersededBy = d.status === 'superseded' ? replacementFor(d) : null;
       throw new OcError('wrong_status', `decision ${id} is ${d.status}`, { status: d.status, ...(supersededBy ? { supersededBy } : {}) });
     }
+    if (ans.reuseSecretKeys !== undefined && ans.relayFromMessageId !== undefined) {
+      throw new OcError('forbidden', 'secret reuse cannot be relayed');
+    }
+    const reused = ans.reuseSecretKeys === undefined ? undefined : resolveReuse(actor, d, ans.reuseSecretKeys, ans.inputs ?? {});
     // VS-955: a reclaim of retained worker copies discards unlanded work, so only captain's own tap
     // answers it — not the weaver, not a relay, not the daemon's auto-approval. Refused before anything
     // is recorded, so the card stays open.
@@ -718,8 +761,9 @@ export function createDecisionsService(ctx: WorkspaceContext, deps: () => CoreSe
 
     // Validate, then settle the secrets, then record — in that order, and all of it before the row
     // is touched: nothing about this answer is written until every value has somewhere to live.
-    const checked = hasInputs ? validateAnswerInputs(d, suppliedInputs) : {};
-    const answerInputs = hasInputs ? settleSecrets(actor, d, checked) : null;
+    const checked = hasInputs ? validateAnswerInputs(d, suppliedInputs, reused) : {};
+    // A reference must never reach settleSecrets: it would replace the credential with its name.
+    const answerInputs = reused ? { ...checked, ...Object.fromEntries(reused) } : hasInputs ? settleSecrets(actor, d, checked) : null;
 
     const key = ans.key ?? null;
     const text = ans.text ?? null;

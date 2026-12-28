@@ -212,14 +212,65 @@ describe('supervisor', () => {
     expect(order).toEqual(['TST-3', 'TST-4', 'TST-1', 'TST-5', 'TST-2']);
   });
 
-  it('warns the conductor when a ticket has waited too long for a slot', async () => {
-    h.ctx.config.defaults.spawnWaitWarnSec = 0;
-    spawnForTicket.mockRejectedValue(Object.assign(new Error('full'), { code: 'role_full' }));
-    seedTicket(h);
-    await supervisor.tick();
-    await new Promise((r) => setTimeout(r, 15));   // the wait is measured in wall-clock seconds
-    await supervisor.tick();
-    expect(wake.calls.some((c) => c.agentId === h.conductorId && String((c.input as { reason: string }).reason).includes('waiting'))).toBe(true);
+  it('reports the actual project capacity and total elapsed wait across reminders', async () => {
+    h.ctx.config.defaults.spawnWaitWarnSec = 60;
+    h.db.update('projects', h.projectId, { maxWorkers: 1 });
+    const now = nowIso();
+    const otherRole = newId();
+    h.db.insert('roles', {
+      id: otherRole, workspaceId: h.workspaceId, projectId: h.projectId, slug: 'other', name: 'Other Role',
+      charterSummary: 'Other work', scopeText: 'Other work', sessionPolicy: 'per_ticket', maxWorkers: 2,
+      status: 'active', specRevision: 1, createdBy: 'conductor', createdAt: now, updatedAt: now,
+    });
+    h.db.insert('projects', {
+      id: newId(), workspaceId: h.workspaceId, slug: 'web', name: 'Web', gitUrl: 'git@example.com:acme/web.git',
+      defaultBranch: 'main', clonePath: join(h.root, 'projects', 'web'), maxWorkers: 2, worktreeProvider: 'git',
+      openspecEnabled: 1, policiesJson: {}, status: 'ready', createdAt: now, updatedAt: now,
+    });
+    const first = h.addWorker(null, { roleId: otherRole });
+    const ticketId = seedTicket(h);
+    const workers = createWorkersService(h.ctx, h.deps);
+    spawnForTicket.mockImplementation(workers.spawnForTicket);
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    const warnings = () => wake.calls.filter((call) => call.input.payload &&
+      (call.input.payload as { kind?: string }).kind === 'spawn_wait');
+    try {
+      await supervisor.tick();
+      expect(warnings()).toEqual([]);
+      clock.mockReturnValue(start + 61_000);
+      await supervisor.tick();
+      expect(warnings()).toEqual([expect.objectContaining({
+        agentId: h.conductorId,
+        input: expect.objectContaining({
+          reason: `TST-1 has been waiting 61 s for a worker slot in project ${h.projectSlug} (1/1 workers in use)`,
+          payload: { kind: 'spawn_wait', ticketId, projectId: h.projectId, projectSlug: h.projectSlug,
+            liveWorkers: 1, maxWorkers: 1, waitedMs: 61_000 },
+        }),
+      })]);
+
+      h.db.update('projects', h.projectId, { maxWorkers: 2 });
+      h.addWorker(null);
+      clock.mockReturnValue(start + 100_000);
+      await supervisor.tick();
+      expect(warnings()).toHaveLength(1);
+      clock.mockReturnValue(start + 122_000);
+      await supervisor.tick();
+      expect(warnings()[1]?.input.payload).toMatchObject({ liveWorkers: 2, maxWorkers: 2, waitedMs: 122_000 });
+
+      h.db.update('agents', first, { status: 'retired' });
+      spawnForTicket.mockResolvedValueOnce({ id: 'admitted' });
+      await supervisor.tick();
+      h.addWorker(null, { roleId: otherRole });
+      clock.mockReturnValue(start + 200_000);
+      await supervisor.tick();
+      expect(warnings()).toHaveLength(2);
+      clock.mockReturnValue(start + 261_000);
+      await supervisor.tick();
+      expect(warnings()[2]?.input.payload).toMatchObject({ waitedMs: 61_000 });
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('retires workers whose ticket is terminal', async () => {

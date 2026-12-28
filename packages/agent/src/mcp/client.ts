@@ -1,3 +1,4 @@
+import { MCP_SERVER_NAME } from '@weave-ai/shared';
 import { McpHttpClient } from './http.js';
 import { McpStdioClient } from './stdio.js';
 import type { McpImagePart, McpToolResult } from './result.js';
@@ -55,6 +56,7 @@ export function createMcpClient(name: string, cfg: McpClientConfig, deps: McpCli
   if (!cfg.url) throw new Error(`MCP server ${name} is HTTP but names no url`);
   return new McpHttpClient({
     url: cfg.url,
+    runServer: name === MCP_SERVER_NAME,
     ...(cfg.headers ? { headers: cfg.headers } : {}),
     ...(cfg.listTimeoutMs !== undefined ? { listTimeoutMs: cfg.listTimeoutMs } : {}),
     ...(cfg.callTimeoutMs !== undefined ? { callTimeoutMs: cfg.callTimeoutMs } : {}),

@@ -1,3 +1,4 @@
+import { createMcpClient } from './client.js';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -69,3 +70,74 @@ it.each(['HTTP 503', 'empty response', 'invalid JSON', 'response interrupted', '
     expect(effects).toBe(1);
   },
 );
+
+describe('bounded run-server read recovery', () => {
+  const signal = new AbortController().signal;
+  const url = 'http://127.0.0.1/mcp';
+  const reset = () => new TypeError('private-sentinel', { cause: { code: 'UND_ERR_SOCKET' } });
+
+  it('recovers a dropped read with a fresh request ID on the original budget', async () => {
+    const ids: unknown[] = [];
+    const budgets: unknown[] = [];
+    server = createServer(async (req, res) => {
+      const msg = await body(req);
+      ids.push(msg.id);
+      if (ids.length === 1) return res.destroy();
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: 'revision 2' }] } }));
+    });
+    await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve));
+    const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`;
+    const client = createMcpClient('weave-ai', { url: endpoint }, {
+      fetch: (input, init) => { budgets.push(init?.signal); return fetch(input, init); },
+    });
+    expect(await client.callTool('weave_ticket_document_get', { id: 'tk' }, signal))
+      .toEqual({ text: 'revision 2', isError: false });
+    expect(ids).toEqual([1, 2]);
+    expect(budgets[0]).toBeInstanceOf(AbortSignal);
+    expect(budgets[1]).toBe(budgets[0]);
+  });
+
+  it.each([
+    ['weave-ai', 'weave_ticket_comments', 2],
+    ['other', 'weave_ticket_comments', 1],
+    ['weave-ai', 'weave_inbox', 1],
+    ['weave-ai', 'weave_knowledge_get', 1],
+    ['weave-ai', 'weave_ticket_checkout', 1],
+    ['weave-ai', 'weave_batch', 1],
+    ['weave-ai', 'unknown_get', 1],
+  ] as const)('limits %s / %s after repeated connection loss', async (serverName, name, attempts) => {
+    let count = 0;
+    const client = createMcpClient(serverName, { url, readOnly: true }, {
+      fetch: async () => { count++; throw reset(); },
+    });
+    await expect(client.callTool(name, {}, signal)).rejects.toMatchObject({
+      message: 'MCP transport failed before response headers. Check for effects before retrying.',
+    });
+    expect(count).toBe(attempts);
+  });
+
+  it('does not renew an exhausted deadline', async () => {
+    let count = 0;
+    const client = createMcpClient('weave-ai', { url, callTimeoutMs: 20 }, {
+      fetch: async (_, init) => {
+        count++;
+        const budget = init!.signal!;
+        if (!budget.aborted) await new Promise(resolve => budget.addEventListener('abort', resolve, { once: true }));
+        throw reset();
+      },
+    });
+    await expect(client.callTool('weave_ticket_comments', {}, signal)).rejects.toMatchObject({ name: 'TimeoutError' });
+    expect(count).toBe(1);
+  });
+
+  it('preserves conflicts and structured failures without a retry', async () => {
+    let count = 0;
+    const client = createMcpClient('weave-ai', { url }, {
+      fetch: async () => ++count === 1 ? new Response('private-sentinel', { status: 409 })
+        : Response.json({ jsonrpc: '2.0', id: 2, result: { isError: true, content: [{ type: 'text', text: 'denied' }] } }),
+    });
+    await expect(client.callTool('weave_ticket_comments', {}, signal)).rejects.toThrow('MCP HTTP 409');
+    expect(await client.callTool('weave_ticket_comments', {}, signal)).toEqual({ isError: true, text: 'denied' });
+    expect(count).toBe(2);
+  });
+});

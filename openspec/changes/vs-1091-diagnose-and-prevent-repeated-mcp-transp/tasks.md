@@ -7,8 +7,8 @@
 ## 2. Prevent recurrence and duplicate effects
 
 - [ ] 2.1 Demonstrate the responsible path with a failing regression, correct the evidenced cause and repeat the timing matrix. Seek further evidence if only injected faults reproduce.
-- [ ] 2.2 Enforce finite recovery for verified safe reads and test exhausted budgets, default-unsafe tools, conflicts and structured failures. Update worker instructions to reconcile uncertain mutations and stop when unresolved.
-- [ ] 2.3 Interrupt before dispatch, during execution and after commit. Assert zero or single persisted effects, original identity where recoverable, unknown outcomes otherwise and no duplicate external attempts. Cover existing keyed races and pending deliveries.
+- [x] 2.2 Enforce finite recovery for verified safe reads and test exhausted budgets, default-unsafe tools, conflicts and structured failures. Update worker instructions to reconcile uncertain mutations and stop when unresolved.
+- [x] 2.3 Interrupt before dispatch, during execution and after commit. Assert zero or single persisted effects, original identity where recoverable, unknown outcomes otherwise and no duplicate external attempts. Cover existing keyed races and pending deliveries.
 
 ## 3. Verify and document
 

@@ -826,6 +826,14 @@ for the original checkout, PR, decision, wake or knowledge revision. Never
 infer rollback from missing logs. If a write may still complete or cannot be
 verified, report the unknown outcome without resubmitting.
 
+The built-in Weave HTTP client retries a single `weave_ticket_comments` or
+`weave_ticket_document_get` call to its reserved run server once on a socket
+loss (reset, broken pipe or Undici socket error). Both attempts share the
+original timeout and caller cancellation signal. HTTP errors, malformed replies,
+inbox, knowledge reads, batches, writes and other servers are excluded.
+Do not layer manual retries on top. External clients including Codex use their
+own transport. This policy cannot prevent or retry a Codex transport failure.
+
 #### Capture and verify an intermittent MCP interruption
 
 1. For a naturally occurring failure, record UTC client start and end if

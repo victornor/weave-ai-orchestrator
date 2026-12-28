@@ -1647,7 +1647,10 @@ describe('restart summary recovery over mock MCP', () => {
           fault = null;
           expect(await call()).toEqual(check);
           fault = 'drop';
-          await expect(call('Summary')).rejects.toThrow('lost acknowledgement');
+          // Race the first two submissions while the key is still absent.
+          const lost = await Promise.allSettled([call('Summary'), call('Summary')]);
+          expect(lost.map(r => r.status === 'rejected' && r.reason.message))
+            .toEqual(['lost acknowledgement', 'lost acknowledgement']);
           fault = null;
           const receipt = await call();
           expect(receipt).toMatchObject({ ok: true, data: { storage: 'stored', threadId,
@@ -1665,7 +1668,12 @@ describe('restart summary recovery over mock MCP', () => {
             await manager.drain();
             expect(sent).toHaveLength(minute * 2);
             expect(sent.slice(-2)).toEqual([expect.stringMatching(/^Back up/), 'Summary']);
-            expect(await call()).toMatchObject({ data: { messageId: id, deliveryStatus: 'failed' } });
+            const failed = await call();
+            expect(failed).toMatchObject({ data: { messageId: id, deliveryStatus: 'failed' } });
+            expect(await Promise.all([call('Summary'), call('Changed')])).toEqual([failed, failed]);
+            await manager.drain();
+            expect(sent).toHaveLength(minute * 2);
+            expect(h.events.filter(e => e.type === 'thread.message' && e.entityId === id)).toHaveLength(1);
           }
           h.db.update('thread_messages', id, { authorKind: 'system' });
           expect(await call('collision')).toMatchObject({ ok: false, error: { code: 'conflict' } });

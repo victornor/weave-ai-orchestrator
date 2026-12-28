@@ -156,6 +156,7 @@ it('separates client cancellation, a call deadline and a shared server pause', a
     deadline.abort();
     await expect(timedOut).rejects.toMatchObject({ name: 'AbortError' });
     await cancelled.promise;
+    for (const h of m.fixtures) expect(h.db.all('SELECT id FROM effects')).toEqual([]);
     paused.resolve();
     await survivor;
     expect(record.mock.calls.filter(([e]) => e.outcome === 'finished')).toHaveLength(1);
@@ -190,5 +191,38 @@ it('attributes a shared loss across two runs independently of client wall time',
       expect(loss.elapsedMs).toBeLessThanOrEqual(Math.ceil(wallMs - heldMs));
     }
     for (const h of m.fixtures) expect(h.db.all('SELECT id FROM effects')).toEqual([{ id: 1 }]);
+  } finally { resume.resolve(); await m.close(); }
+});
+
+it('allows an in-flight write to commit once after the caller disconnects', async () => {
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const committed = Promise.withResolvers<void>();
+  const disconnected = Promise.withResolvers<void>();
+  const m = await matrix(undefined, async closed => {
+    void closed.then(() => disconnected.resolve());
+  });
+  const h = m.fixtures[0]!;
+  h.impls.tickets.checkout = async () => {
+    started.resolve();
+    await resume.promise;
+    h.db.run('INSERT INTO effects DEFAULT VALUES');
+    committed.resolve();
+    return { id: 1 };
+  };
+  try {
+    const controller = new AbortController();
+    const result = m.round(0, true, controller.signal);
+    await started.promise;
+    controller.abort();
+    await expect(result).rejects.toMatchObject({ name: 'AbortError' });
+    await disconnected.promise;
+    expect(h.db.all('SELECT id FROM effects')).toEqual([]);
+    expect(record.mock.calls.map(([e]) => e)).toContainEqual(expect.objectContaining({
+      stage: 'dispatch', outcome: 'premature_close', tool: 'weave_ticket_checkout',
+    }));
+    resume.resolve();
+    await committed.promise;
+    expect(h.db.all('SELECT id FROM effects')).toEqual([{ id: 1 }]);
   } finally { resume.resolve(); await m.close(); }
 });

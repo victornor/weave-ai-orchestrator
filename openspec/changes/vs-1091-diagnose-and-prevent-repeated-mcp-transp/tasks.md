@@ -1,8 +1,8 @@
 ## 1. Establish the failure boundary
 
-- [ ] 1.1 Build the isolated HTTP reproduction across inbox, checkout, PR, ask, wake and KB calls. Record sanitized baseline results across warm, restart, simultaneous and staggered clients with fresh and reused connections.
+- [x] 1.1 Build the isolated HTTP reproduction across inbox, checkout, PR, ask, wake and KB calls. Record sanitized baseline results across warm, restart, simultaneous and staggered clients with fresh and reused connections.
 - [ ] 1.2 Compare the 10–16 s failures and ~31 s run age with separate client lifetime, call deadline and shared pause controls. Capture real response shapes and distinguish structured errors, HTTP failures, empty, truncated and malformed responses.
-- [ ] 1.3 Correlate route and adapter events through finish or premature close. Verify independent concurrent traces, timing, listener cleanup and exclusion of sensitive inputs.
+- [x] 1.3 Correlate route and adapter events through finish or premature close. Verify independent concurrent traces, timing, listener cleanup and exclusion of sensitive inputs.
 
 ## 2. Prevent recurrence and duplicate effects
 

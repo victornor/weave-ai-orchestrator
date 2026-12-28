@@ -60,17 +60,37 @@ export class McpHttpClient implements McpClient {
   private async post(body: unknown, signal: AbortSignal, expectReply: boolean): Promise<Response | null> {
     const headers: Record<string, string> = { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...this.o.headers };
     if (this.sessionId) headers['mcp-session-id'] = this.sessionId;
-    const res = await this.f(this.o.url, { method: 'POST', headers, body: JSON.stringify(body), signal });
+    const payload = JSON.stringify(body);
+    const res = await this.f(this.o.url, { method: 'POST', headers, body: payload, signal }).catch(() => {
+      signal.throwIfAborted();
+      throw new Error('MCP transport failed before response headers. Check for effects before retrying.');
+    });
     const sid = res.headers.get('mcp-session-id');
     if (sid) this.sessionId = sid;
-    if (!res.ok) throw new Error(`MCP HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
+    if (!res.ok) {
+      void res.body?.cancel().catch(() => undefined);
+      throw new Error(`MCP HTTP ${res.status}. Check for effects before retrying.`);
+    }
     if (!expectReply) { await res.arrayBuffer().catch(() => undefined); return null; }
     return res;
   }
 
   private async readRpc(res: Response, id: number, signal: AbortSignal): Promise<Rpc> {
     const type = res.headers.get('content-type') ?? '';
-    if (!type.includes('text/event-stream')) return (await res.json()) as Rpc;
+    if (!type.includes('text/event-stream')) {
+      const text = await res.text().catch(() => {
+        signal.throwIfAborted();
+        throw new Error('MCP response interrupted. Check for effects before retrying.');
+      });
+      if (!text.trim()) throw new Error('MCP empty response. Check for effects before retrying.');
+      let rpc: Rpc;
+      try { rpc = JSON.parse(text) as Rpc; }
+      catch { throw new Error('MCP invalid JSON. Check for effects before retrying.'); }
+      if (!rpc || rpc.jsonrpc !== '2.0' || rpc.id !== id || (!rpc.error && !rpc.result)) {
+        throw new Error('MCP invalid reply. Check for effects before retrying.');
+      }
+      return rpc;
+    }
     const parser = new SseParser();
     const reader = res.body!.getReader();
     const pick = (events: Array<{ data: string }>): Rpc | null => {

@@ -799,11 +799,18 @@ If delivery remains unclear, flag the uncertainty for review and avoid replay.
 Compare the client timestamp and sanitized HTTP or JSON-RPC code with daemon
 log records for the same `runId` and time window under `domain=http`,
 `component=mcp`. Use `tool`, `stage`, `elapsedMs` and HTTP `status` when present.
-Concurrent calls can overlap. Keep arguments, tokens, bodies and raw errors
+Concurrent calls can overlap. Group events by server-generated `requestId`.
+At ingress, compare process uptime (`daemonAgeMs`) and age since run ID
+creation (`runAgeMs`, omitted for non-ULIDs) with request `elapsedMs`.
+Neither measures client lifetime. `seenMcpSocket` identifies a socket already
+observed by the MCP route, including overlapping requests. Keep arguments, tokens, bodies and raw errors
 out of incident reports.
 
 | Outcome | Interpretation |
 | --- | --- |
+| `ingress` (debug) | An authorized request reached the Node MCP route. |
+| `finished` (debug) | Node finished writing the response. Client receipt remains unknown. |
+| `premature_close` | Connection closed before HTTP finish. Reconcile possible effects even if status is 200. |
 | `handled_error` (debug) | A handler or validation error was encoded as a Weave result. Check the structured error code. |
 | `encoding_error` | Dispatch returned but preparing the result failed. A non-retryable fallback warns that effects are possible. |
 | `http_rejected` | The SDK returned a non-success HTTP status. At stage `request` no tool dispatch was observed. |
@@ -813,8 +820,11 @@ out of incident reports.
 
 Stage `result` means a tool response was built. Stage `batch` groups multiple
 calls. Neither a prepared response nor a log gap proves client receipt.
-Authentication failures before route entry and connection loss after handoff
-can be outside this trace.
+Authentication failures before route entry and failures outside the daemon
+can be absent from this trace. After a lost reply check authoritative state
+for the original checkout, PR, decision, wake or knowledge revision. Never
+infer rollback from missing logs. If a write may still complete or cannot be
+verified, report the unknown outcome without resubmitting.
 
 ### Workers stall or pile up
 

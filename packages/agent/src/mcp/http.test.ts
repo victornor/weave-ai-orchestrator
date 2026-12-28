@@ -44,3 +44,28 @@ for (const sse of [false, true]) {
     });
   });
 }
+
+it.each(['HTTP 503', 'empty response', 'invalid JSON', 'response interrupted', 'transport failed before response headers'])(
+  'reports MCP %s without exposing content or replaying a mutation',
+  async fault => {
+    let effects = 0;
+    server = createServer(async (req, res) => {
+      await body(req);
+      effects++;
+      if (fault === 'transport failed before response headers') return res.destroy();
+      if (fault === 'response interrupted') {
+        res.writeHead(200, { 'content-length': 1000, connection: 'close' });
+        res.end('private-sentinel');
+        return;
+      }
+      res.writeHead(fault === 'HTTP 503' ? 503 : 200);
+      res.end(fault === 'empty response' ? '' : 'private-sentinel');
+    });
+    await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`;
+    const client = new McpHttpClient({ url });
+    await expect(client.callTool('weave_ask', {}, AbortSignal.timeout(3000)))
+      .rejects.toMatchObject({ message: `MCP ${fault}. Check for effects before retrying.` });
+    expect(effects).toBe(1);
+  },
+);

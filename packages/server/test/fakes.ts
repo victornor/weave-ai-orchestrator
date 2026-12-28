@@ -235,6 +235,7 @@ export function makeHarness(options: HarnessOptions = {}): Harness {
       },
     }),
     decisions: impl('decisions', {
+      workerQuestionForm: () => null,
       get: (id: string) => { const d = decisions.get(id); if (!d) throw new OcError('not_found', `decision ${id} not found`); return d; },
       list: () => [...decisions.values()],
       create: (_actor: Actor, input: { title: string; kind: Decision['kind']; owner?: Decision['owner']; projectId?: string | null; inputs?: Decision['inputs']; askedByAgentId?: string | null }) => {

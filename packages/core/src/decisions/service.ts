@@ -49,6 +49,22 @@ export function createDecisionsService(ctx: WorkspaceContext, deps: () => CoreSe
     const agent = db.get<{ kind: string; ticketId: string | null }>('SELECT kind, ticket_id AS ticketId FROM agents WHERE id = ?', [askedByAgentId]);
     return agent?.kind === 'worker' || (agent?.kind === 'session' && agent.ticketId != null);
   }
+  function workerQuestionForm(agentId: string, id: string) {
+    if (agentId !== conductorId()) return null;
+    const d = find(id);
+    if (!d || d.owner !== 'weaver' || !(ASKABLE_DECISION_KINDS as readonly string[]).includes(d.kind)
+      || !askedByWorker(d.askedByAgentId)) return null;
+
+    const choice = ({ key, label, description, recommended }: NonNullable<DecisionInput['choices']>[number]) =>
+      ({ key, label, description, recommended });
+    return {
+      id: d.id, ticketId: d.ticketId, kind: d.kind, status: d.status, title: d.title, context: d.context,
+      options: d.options.map(choice), allowFreeText: d.allowFreeText, recommendation: d.recommendation,
+      inputs: d.inputs.map(({ key, label, type, required, description, choices, allowOther }) => ({
+        key, label, type, required: required ?? false, description, choices: choices?.map(choice), allowOther,
+      })),
+    };
+  }
   function wake(agentId: string | null | undefined, source: Parameters<CoreServices['wake']['enqueue']>[1]['source'], reason: string, payload: Record<string, unknown> = {}, idempotencyKey?: string): void {
     if (!agentId) return;
     try {
@@ -854,6 +870,7 @@ export function createDecisionsService(ctx: WorkspaceContext, deps: () => CoreSe
   return {
     create,
     get,
+    workerQuestionForm,
 
     list(filter = {}) {
       const where: string[] = ['workspace_id = ?'];

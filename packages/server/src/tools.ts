@@ -456,6 +456,15 @@ export const TOOLS: ToolDef[] = [
             bucket.decisions.push(entry); break;
           }
           case 'conductor_request': case 'mention': bucket.steering.push(entry); break;
+          case 'system': {
+            const id = (w.payload as { decisionId?: unknown } | null)?.decisionId;
+            if (ctx.claims.agentKind === 'weaver' && typeof id === 'string') {
+              const form = svc(ctx).decisions.workerQuestionForm(ctx.claims.agentId, id);
+              if (form) entry.decision = form;
+            }
+            bucket.other.push(entry);
+            break;
+          }
           case 'routine': break;
           default: bucket.other.push(entry);
         }
@@ -1138,6 +1147,16 @@ export const TOOLS: ToolDef[] = [
     name: 'weave_worker_cancel', scope: 'weaver', input: z.object({ id: z.string().min(1), reason: z.string().min(1) }),
     description: 'Cancel a worker. The worktree is left alone — discarding unlanded work is a human discard_approval.',
     handler: (ctx, i) => svc(ctx).workers.cancel(ctx.actor, i.id, i.reason),
+  },
+  {
+    name: 'weave_decision_get', scope: 'weaver',
+    input: z.object({ id: z.string().min(1) }),
+    description: 'Read a worker decision you own by ID, including its full question, current status, options and input keys. The same form is included on the decision wake in weave_inbox. Use this lookup when a reply arrives on a later turn.',
+    handler: (ctx, i) => {
+      const form = svc(ctx).decisions.workerQuestionForm(ctx.claims.agentId, i.id);
+      if (!form) throw new OcError('not_found', `worker decision ${i.id} not found`);
+      return form;
+    },
   },
   {
     name: 'weave_decision_answer', scope: 'weaver',

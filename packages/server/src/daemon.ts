@@ -642,7 +642,9 @@ async function startLoopbackListener(): Promise<LoopbackListener> {
   };
   let app: ReturnType<typeof createApp> | null = null;
   const socket = process.env.AC_LOOPBACK_SOCKET;
-  const server = createAdaptorServer({ fetch: fetch as never });
+  // Keep native fetch responses instanceof Response on every listener. Transformers
+  // otherwise skips the filesystem cache and ONNX receives neither a path nor bytes.
+  const server = createAdaptorServer({ overrideGlobalObjects: false, fetch: fetch as never });
   const url = await new Promise<string>((res, rej) => {
     server.once('error', rej);
     if (socket) server.listen(socket, () => res(`http+unix://${socket}`));
@@ -663,8 +665,8 @@ async function listen(
   wait: StartOptions['listenWait'] = {},
 ): Promise<ServerType> {
   const server = o.tls
-    ? createAdaptorServer({ fetch: fetch as never, createServer: createHttpsServer, serverOptions: { cert: o.tls.cert, key: o.tls.key } })
-    : createAdaptorServer({ fetch: fetch as never, createServer: createHttpServer });
+    ? createAdaptorServer({ overrideGlobalObjects: false, fetch: fetch as never, createServer: createHttpsServer, serverOptions: { cert: o.tls.cert, key: o.tls.key } })
+    : createAdaptorServer({ overrideGlobalObjects: false, fetch: fetch as never, createServer: createHttpServer });
   await listenWithWait(
     (attempt) => new Promise<void>((res, rej) => { server.once('error', rej); server.listen(o.port, wait.hostForAttempt?.(attempt) ?? o.host, () => { server.off('error', rej); res(); }); }),
     { host: o.host, ...wait },

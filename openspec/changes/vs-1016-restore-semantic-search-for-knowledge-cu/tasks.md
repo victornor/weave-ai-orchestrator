@@ -1,6 +1,6 @@
 ## 1. Reproduce packaged model resolution
 
-- [ ] 1.1 Compare the VS-892 and current packaged Node dependency and cache paths. Capture a sanitized failing trace with scratch config and identify the first failing step.
+- [x] 1.1 Compare the VS-892 and current packaged Node dependency and cache paths. Capture a sanitized failing trace with scratch config and identify the first failing step.
 - [ ] 1.2 Turn the captured conditions into an isolated regression that fails on the original loader and verifies the resolved model resource.
 
 ## 2. Restore loading and diagnostics

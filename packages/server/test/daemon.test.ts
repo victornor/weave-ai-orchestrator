@@ -43,6 +43,8 @@ describe('startDaemon', () => {
 
     const health = await fetch(new URL('/api/health', daemon.loopbackUrl));
     expect(health.status).toBe(200);
+    // Transformers only caches downloaded ONNX weights when this native fetch check passes.
+    expect(health).toBeInstanceOf(Response);
     const payload = await health.json();
     expect(payload.ok).toBe(true);
     expect(payload.workspaces.map((w: { id: string }) => w.id)).toContain('smoke');

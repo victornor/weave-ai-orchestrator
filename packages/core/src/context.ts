@@ -93,7 +93,7 @@ export interface WorkspaceContext {
    * records the fingerprint it started under; a changed one retires it so the new schema reaches the
    * agent on its next turn.
    */
-  toolContractHash?: (kind: import('@weave-ai/shared').AgentKind) => string;
+  toolContractHash?: (kind: import('@weave-ai/shared').AgentKind, agentId?: string) => string;
   /** Persist the (possibly updated) workspace.yaml. */
   saveConfig(next: WorkspaceConfig): Promise<void>;
 }

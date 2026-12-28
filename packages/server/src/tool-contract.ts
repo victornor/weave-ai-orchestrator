@@ -19,17 +19,18 @@ export function contractHash(defs: readonly ToolListEntry[]): string {
 }
 
 /** The fingerprint of the tool list this workspace serves an agent kind. */
-export function toolContractHash(kind: AgentKind, ws: WorkspaceRuntime): string {
-  return contractHash(toolListFor(kind, ws));
+export function toolContractHash(kind: AgentKind, ws: WorkspaceRuntime, agentId?: string): string {
+  return contractHash(toolListFor(kind, ws, false, agentId));
 }
 
 /**
- * A per-workspace provider, memoized per kind. The surface is fixed once the workspace's plugins
- * have loaded, so it is computed once per daemon lifetime and only moves across an upgrade.
+ * A per-workspace provider, memoized per kind. Persistent sessions depend on live employee permissions
+ * and must be resolved separately before each resume.
  */
-export function toolContractProvider(ws: WorkspaceRuntime): (kind: AgentKind) => string {
+export function toolContractProvider(ws: WorkspaceRuntime): (kind: AgentKind, agentId?: string) => string {
   const cache = new Map<AgentKind, string>();
-  return (kind) => {
+  return (kind, agentId) => {
+    if (kind === 'session') return toolContractHash(kind, ws, agentId);
     let hash = cache.get(kind);
     if (hash === undefined) {
       hash = toolContractHash(kind, ws);

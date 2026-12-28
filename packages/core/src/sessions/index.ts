@@ -138,7 +138,7 @@ export function createSessions(ctx: WorkspaceContext): SessionsService {
       const agent = ctx.db.get<{ kind: AgentKind; runtimeId: string }>('SELECT kind, runtime_id FROM agents WHERE id = ?', [agentId]);
       log.info({ agentId, reason }, 'session reset');
       const runtimeId = agent?.runtimeId ?? modelSettingFor(modelsFor(ctx), agent?.kind ?? 'worker').runtime;
-      return create(agentId, runtimeId, agent ? ctx.toolContractHash?.(agent.kind) ?? null : null);
+      return create(agentId, runtimeId, agent ? ctx.toolContractHash?.(agent.kind, agentId) ?? null : null);
     },
 
     close(agentId) {

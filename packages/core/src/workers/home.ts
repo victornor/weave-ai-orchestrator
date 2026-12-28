@@ -46,7 +46,7 @@ export function skillsFor(ctx: WorkspaceContext, agent: Pick<Agent, 'kind' | 'ti
   return entries.filter((n) => wanted.includes(n)).map((n) => ({ name: n, dir: join(ctx.skillsDir, n) }));
 }
 
-interface Marker { briefRevision: number; specRevision: number; roleRevision: number | null; runtimeId?: string; skillPosture?: SkillPosture; renderedAt: string }
+interface Marker { employee?: boolean; briefRevision: number; specRevision: number; roleRevision: number | null; runtimeId?: string; skillPosture?: SkillPosture; renderedAt: string }
 
 function readMarker(home: string): Marker | null {
   try { return JSON.parse(readFileSync(join(home, MARKER), 'utf8')) as Marker; } catch { return null; }
@@ -54,7 +54,8 @@ function readMarker(home: string): Marker | null {
 
 function currentRevisions(ctx: WorkspaceContext, agent: Agent): Omit<Marker, 'renderedAt'> {
   const role = agent.roleId ? ctx.db.get<Role>('SELECT * FROM roles WHERE id = ?', [agent.roleId]) : null;
-  return { briefRevision: agent.briefRevision, specRevision: role?.specRevision ?? 0, roleRevision: agent.roleRevision ?? null, runtimeId: agent.runtimeId, skillPosture: skillPostureOf(agent) };
+  const employee = agent.kind === 'session' && !!ctx.db.get('SELECT id FROM employees WHERE id=?', [agent.id]);
+  return { employee, briefRevision: agent.briefRevision, specRevision: role?.specRevision ?? 0, roleRevision: agent.roleRevision ?? null, runtimeId: agent.runtimeId, skillPosture: skillPostureOf(agent) };
 }
 
 /** Render AGENTS.md (+ brief.md, notes.md for workers) and install skills for the agent's runtime. */
@@ -100,7 +101,7 @@ export async function ensureHomeCurrent(ctx: WorkspaceContext, deps: () => CoreS
   const briefUpdated = !!marker && marker.briefRevision !== cur.briefRevision;
   const charterChanged = !!marker && marker.specRevision !== cur.specRevision;
   const runtimeChanged = !!marker && marker.runtimeId !== cur.runtimeId;
-  const postureChanged = !!marker && marker.skillPosture !== cur.skillPosture;
+  const postureChanged = !!marker && (marker.skillPosture !== cur.skillPosture || !!marker.employee !== cur.employee);
   if (!missing && marker && !briefUpdated && !charterChanged && !runtimeChanged && !postureChanged) return { rerendered: false, briefUpdated: false, charterChanged: false };
   await renderHome(ctx, deps, agent);
   return { rerendered: true, briefUpdated, charterChanged };

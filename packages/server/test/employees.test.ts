@@ -282,6 +282,8 @@ it('separates operations from engineering, serializes assignments and deduplicat
     expect(names).toContain('weave_employee_propose_ticket');
     expect(names).not.toContain('weave_session_take_ticket');
     expect(names).not.toContain('weave_ticket_transition');
+    expect(() => toolListFor('session', ws, false, e.id, 'another-project')).toThrow(/another project/);
+    expect(toolListFor('session', ws, true, e.id).map(t => t.name)).not.toContain('weave_employee_duties');
     expect((await post(e.id + '/implement', {})).status).toBe(404);
     const t = services.tickets.create(actor, { projectId: h.projectId, title: 'Repair pipeline', kind: 'task' });
     expect((await post(e.id + '/watch', { ticketId: t.identifier })).status).toBe(200);

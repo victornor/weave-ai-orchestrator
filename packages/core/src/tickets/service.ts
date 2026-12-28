@@ -885,8 +885,6 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
     const forge = ctx.registries.forges.get('github');
     if (!p || !pr.url || !forge || !existsSync(p.clonePath)) throw new OcError('merge_unverified', 'Cannot verify PR without project clone, URL and forge');
     const branch = sourceBranch(t);
-    const rev = await git(['rev-parse', '--verify', 'refs/heads/' + branch], p.clonePath);
-    if (!rev.ok) throw new OcError('merge_unverified', 'Cannot verify local branch ' + branch);
     const state = await forge.prState(p.clonePath, pr.url).catch(() => null);
     if (!state) throw new OcError('merge_unverified', 'Cannot read PR ' + pr.url);
     const current = get(t.id);
@@ -897,7 +895,12 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
     if (branch === fresh.defaultBranch || branch === fresh.landingBranch) {
       throw new MergeDrift('A shared branch cannot be landed as a ticket branch. Use project promotion');
     }
-    return verifyPr({ ...fresh, policies: fresh.policies ?? {} }, current, pr.url, branch, rev.stdout.trim(), state, expected);
+    // VS-1123: bind from the forge's live PR head. The primary clone's local branch ref is not
+    // updated by a daemon preparation push from its detached scratch worktree, and the cached
+    // delivery head can lag as well, so neither can be required to equal the live head. A stale
+    // cache must not block raising or repairing an approval; expected still pins an answered card.
+    if (!state.headSha) throw new MergeDrift('Forge did not report a head for ' + pr.url);
+    return verifyPr({ ...fresh, policies: fresh.policies ?? {} }, current, pr.url, branch, state.headSha, state, expected);
   }
 
   function raiseMergeApproval(actor: Actor, t: Ticket, binding: MergeBinding | null, repair = false) {
@@ -2122,6 +2125,14 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
                   }
                   if (outcome.kind === 'checks_pending') {
                     throw new OcError('merge_checks_pending', 'required checks are pending on the archived branch; retry once they resolve', { prUrl: pr.url }, true);
+                  }
+                  if (outcome.kind === 'head_pending') {
+                    // VS-1123: the forge has not caught up with our own preparation push. Keep the
+                    // grant bound to the prepared head and let the caller retry; never consume the
+                    // approval for a read that is merely late.
+                    throw new OcError('merge_checks_pending',
+                      `the forge has not reported the prepared head ${outcome.expectedHead.slice(0, 12)} yet (observed ${outcome.observedHead?.slice(0, 12) ?? 'none'}); retry landing`,
+                      { prUrl: pr.url, expectedHead: outcome.expectedHead, observedHead: outcome.observedHead }, true);
                   }
                   if (outcome.kind === 'checks_failed') {
                     return failLanding('required checks failed on the archived branch');

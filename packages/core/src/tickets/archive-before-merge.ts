@@ -158,6 +158,10 @@ export interface ArchiveThenMergeOpts {
    * rebuild would silently drop. Defaults to false — the pre-VS-408 behaviour.
    */
   rebuildArchiveOnConflict?: boolean;
+  /** VS-1123: how many times to read the forge's PR head back after a preparation push, waiting for it to report the pushed head. Defaults to `PUSHED_HEAD_READ_ATTEMPTS`. */
+  headReadAttempts?: number;
+  /** VS-1123: pause between those reads. Defaults to `PUSHED_HEAD_READ_DELAY_MS`; a test passes 0. */
+  headReadDelayMs?: number;
   /** VS-383: where the scratch worktree is created — under the workspace state dir, never `/tmp`. */
   scratch: ScratchTarget;
 }
@@ -167,7 +171,30 @@ export type ArchiveThenMergeOutcome =
   | { kind: 'conflict'; detail: string }
   | { kind: 'rebuild_failed'; detail: string }
   | { kind: 'checks_pending' }
-  | { kind: 'checks_failed' };
+  | { kind: 'checks_failed' }
+  | { kind: 'head_pending'; expectedHead: string; observedHead: string | null };
+
+/**
+ * VS-1123: how long a landing waits for the forge to report the head its own preparation push just
+ * pushed before treating the read as a lagging cache. GitHub's PR API can briefly return the
+ * pre-push head after an accepted push; a bounded read-back avoids rejecting the daemon's own push
+ * as drift while keeping an unbounded lag from stalling a landing.
+ */
+export const PUSHED_HEAD_READ_ATTEMPTS = 10;
+export const PUSHED_HEAD_READ_DELAY_MS = 1_000;
+let defaultHeadReadAttempts = PUSHED_HEAD_READ_ATTEMPTS;
+let defaultHeadReadDelayMs = PUSHED_HEAD_READ_DELAY_MS;
+
+/** Test-only: override the default post-push read-back policy (service callers cannot pass options). Pass null to restore. */
+export function setPushedHeadReadPolicyForTests(policy: { attempts?: number; delayMs?: number } | null): void {
+  defaultHeadReadAttempts = policy?.attempts ?? PUSHED_HEAD_READ_ATTEMPTS;
+  defaultHeadReadDelayMs = policy?.delayMs ?? PUSHED_HEAD_READ_DELAY_MS;
+}
+
+async function isAncestorOf(repo: string, ancestor: string, descendant: string): Promise<boolean> {
+  if (!/^[0-9a-f]{40}$/.test(ancestor) || !/^[0-9a-f]{40}$/.test(descendant)) return false;
+  return (await git(['merge-base', '--is-ancestor', ancestor, descendant], repo, 15_000)).ok;
+}
 
 /**
  * VS-393: how long a landing waits for a check rollup to appear on the head it just pushed or the
@@ -284,25 +311,38 @@ export async function attemptArchiveThenMerge(opts: ArchiveThenMergeOpts): Promi
     let changed = false;
     let archivedAs: string | null = null;
     let rebuilt = false;
+    // VS-1123: does this branch still carry work only preparation can add (an archive commit)? A
+    // branch with nothing to archive can be merged as approved when the forge reports it mergeable,
+    // even while its base has advanced — no rebase, no head churn, no fresh approval card.
+    const stillUnarchivedBefore = changeName ? existsSync(join(scratch.path, 'openspec', 'changes', changeName)) : false;
+    const archivedElsewhereBefore = changeName && !stillUnarchivedBefore ? cli.archivedDirFor(scratch.path, changeName) : null;
+    const archiveNeeded = !!changeName && (stillUnarchivedBefore || (!archivedElsewhereBefore && !opts.missingChangeIsOk));
     const fresh = await isFreshAgainstLanding(scratch.path, 'HEAD', landingRef);
+    let mergeApprovedHeadAsIs = false;
     if (!fresh) {
-      const rebased = await rebaseOntoLanding(scratch.path, landingRef);
-      if (rebased.ok) {
-        changed = true;
-      } else if (opts.rebuildArchiveOnConflict && changeName) {
-        // VS-408: the rebase can never apply when the archive commit rewrites a spec file main has
-        // changed since the branch was cut. Rebuild the archive against the current landing tip
-        // instead of retrying a conflict that cannot resolve (see design.md Decisions 1-3).
-        try {
-          const result = await rebuildArchiveFromLandingTip(scratch.path, landingRef, changeName);
-          archivedAs = result.archivedAs;
-          rebuilt = true;
+      if (!archiveNeeded) {
+        const evidence = await forge.prState(clonePath, prUrl).catch(() => null);
+        mergeApprovedHeadAsIs = evidence?.state === 'open' && !evidence.isDraft && evidence.mergeable === true;
+      }
+      if (!mergeApprovedHeadAsIs) {
+        const rebased = await rebaseOntoLanding(scratch.path, landingRef);
+        if (rebased.ok) {
           changed = true;
-        } catch (e) {
-          return { kind: 'rebuild_failed', detail: e instanceof Error ? e.message : String(e) };
+        } else if (opts.rebuildArchiveOnConflict && changeName) {
+          // VS-408: the rebase can never apply when the archive commit rewrites a spec file main has
+          // changed since the branch was cut. Rebuild the archive against the current landing tip
+          // instead of retrying a conflict that cannot resolve (see design.md Decisions 1-3).
+          try {
+            const result = await rebuildArchiveFromLandingTip(scratch.path, landingRef, changeName);
+            archivedAs = result.archivedAs;
+            rebuilt = true;
+            changed = true;
+          } catch (e) {
+            return { kind: 'rebuild_failed', detail: e instanceof Error ? e.message : String(e) };
+          }
+        } else {
+          return { kind: 'conflict', detail: rebased.detail };
         }
-      } else {
-        return { kind: 'conflict', detail: rebased.detail };
       }
     }
     if (changeName && !rebuilt) {
@@ -346,11 +386,30 @@ export async function attemptArchiveThenMerge(opts: ArchiveThenMergeOpts): Promi
     // VS-466: the exact head this landing produces — the scratch worktree's HEAD after any push, and
     // the remote branch tip (fetched above) when nothing needed pushing.
     const expectedHead = await head();
+    const prePushHead = authority?.sha ?? null;
     if (authority) {
       if (changed) authority.advance(expectedHead);
       else if (expectedHead !== authority.sha) throw new MergeDrift('Scratch HEAD changed without a preparation push');
     }
-    const state = await forge.prState(clonePath, prUrl);
+    // VS-1123: after our own preparation push the forge can briefly keep reporting the pre-push
+    // head (or a head derived from the pushed one). Read back until it reports the pushed head, so
+    // the daemon never rejects its own push as MergeDrift; an unrelated head still fails verification.
+    let state = await forge.prState(clonePath, prUrl);
+    if (authority) {
+      const attempts = Math.max(1, opts.headReadAttempts ?? defaultHeadReadAttempts);
+      const delayMs = opts.headReadDelayMs ?? defaultHeadReadDelayMs;
+      for (let i = 0; i < attempts; i += 1) {
+        const observed = state.headSha ?? null;
+        if (observed === expectedHead) break;
+        // A rebase rewrites the branch commits, so the pre-push head is not an ancestor of the
+        // prepared head; it is lagging evidence only because we just observed it before the push.
+        const lagging = !observed || observed === prePushHead || await isAncestorOf(scratch.path, observed, expectedHead);
+        if (!lagging) break;
+        if (i === attempts - 1) return { kind: 'head_pending', expectedHead, observedHead: observed };
+        if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+        state = await forge.prState(clonePath, prUrl);
+      }
+    }
     authority?.verify(state);
     if (opts.local) return await opts.local.finish(archivedAs);
     // A rollup the forge reports for any head other than the one this landing produces is evidence

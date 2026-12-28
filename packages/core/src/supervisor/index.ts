@@ -162,7 +162,7 @@ export function createSupervisor(ctx: WorkspaceContext, deps: () => CoreServices
   const state = runState(ctx);
   const interrupted = new Map<string, number>();
   const retried = new Set<string>();
-  const spawnWaitSince = new Map<string, number>();
+  const spawnWaits = new Map<string, { roleId: string; projectId: string; since: number; lastWarningAt: number }>();
   /** VS-202: agentId -> the `last_run_at` value already raised as stalled, so a still-stalled worker is not re-notified every sweep. */
   const stalledNotified = new Map<string, string>();
   /**
@@ -406,32 +406,49 @@ export function createSupervisor(ctx: WorkspaceContext, deps: () => CoreServices
          AND NOT (status = 'merging' AND merge_started_at IS NULL) ORDER BY ${QUEUE_ORDER_SQL}`,
       [ctx.workspaceId, ...WORKER_STATUSES],
     );
+    const capacityBlocked = new Set<string>();
     for (const ticket of tickets) {
       if (ticket.status === 'merging' && held(ctx.paths.state, ticket.id)) continue;
       if (liveWorkerFor(ticket.id)) continue;
-      const role = ctx.db.get<{ id: string; status: string; name: string }>('SELECT id, status, name FROM roles WHERE id = ?', [ticket.assigneeRoleId!]);
+      const role = ctx.db.get<{ id: string; status: string }>('SELECT id, status FROM roles WHERE id = ?', [ticket.assigneeRoleId!]);
       if (!role || role.status !== 'active') continue;
       try {
         await deps().workers.spawnForTicket({ kind: 'system', id: null }, ticket.id);
-        spawnWaitSince.delete(ticket.id);
       } catch (e) {
-        const code = (e as { code?: string }).code;
-        if (code === 'role_full') {
-          const since = spawnWaitSince.get(ticket.id) ?? Date.now();
-          spawnWaitSince.set(ticket.id, since);
-          const waitedSec = (Date.now() - since) / 1000;
-          if (waitedSec > (ctx.config.defaults.spawnWaitWarnSec ?? 600)) {
-            spawnWaitSince.set(ticket.id, Date.now());
-            log.warn({ ticket: ticket.identifier, role: role.name }, 'ticket has waited for a worker slot');
-            try {
-              const conductor = deps().workers.conductor();
-              deps().wake.enqueue(conductor.id, { source: 'system', reason: `${ticket.identifier} has been waiting ${Math.round(waitedSec / 60)} min for a free ${role.name} slot`, payload: { ticketId: ticket.id, kind: 'spawn_wait' }, requestedBy: { kind: 'system', id: null } });
-            } catch { /* no conductor yet */ }
-          }
-        } else {
+        const failure = e as { code?: string; details?: Record<string, unknown> } | null;
+        const { code, details } = failure ?? {};
+        const { projectId, projectSlug, liveWorkers, maxWorkers } = details ?? {};
+        if (code !== 'role_full' || typeof projectId !== 'string' || typeof projectSlug !== 'string'
+          || typeof liveWorkers !== 'number' || typeof maxWorkers !== 'number') {
           log.error({ ticket: ticket.identifier, err: String(e) }, 'spawn failed');
+          continue;
         }
+
+        capacityBlocked.add(ticket.id);
+        const now = Date.now();
+        const previous = spawnWaits.get(ticket.id);
+        const wait = previous?.roleId === role.id && previous.projectId === projectId
+          ? previous : { roleId: role.id, projectId, since: now, lastWarningAt: now };
+        spawnWaits.set(ticket.id, wait);
+        if (now - wait.lastWarningAt <= (ctx.config.defaults.spawnWaitWarnSec ?? 600) * 1000) continue;
+
+        wait.lastWarningAt = now;
+        const waitedMs = now - wait.since;
+        const capacity = { projectId, projectSlug, liveWorkers, maxWorkers };
+        log.warn({ ticket: ticket.identifier, ...capacity, waitedMs }, 'ticket has waited for a project worker slot');
+        try {
+          const conductor = deps().workers.conductor();
+          deps().wake.enqueue(conductor.id, {
+            source: 'system',
+            reason: `${ticket.identifier} has been waiting ${Math.round(waitedMs / 1000)} s for a worker slot in project ${projectSlug} (${liveWorkers}/${maxWorkers} workers in use)`,
+            payload: { ticketId: ticket.id, kind: 'spawn_wait', ...capacity, waitedMs },
+            requestedBy: { kind: 'system', id: null },
+          });
+        } catch { /* no conductor yet */ }
       }
+    }
+    for (const ticketId of spawnWaits.keys()) {
+      if (!capacityBlocked.has(ticketId)) spawnWaits.delete(ticketId);
     }
   }
 

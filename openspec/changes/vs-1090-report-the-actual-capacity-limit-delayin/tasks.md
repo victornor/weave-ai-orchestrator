@@ -1,7 +1,7 @@
 ## 1. Capture and report admission evidence
 
-- [ ] 1.1 Attach the checked project identity, live count and limit to the spawn gate's capacity refusal.
-- [ ] 1.2 Use the refusal evidence for supervisor logs and conductor wakes and track total wait separately from reminder cadence.
+- [x] 1.1 Attach the checked project identity, live count and limit to the spawn gate's capacity refusal.
+- [x] 1.2 Use the refusal evidence for supervisor logs and conductor wakes and track total wait separately from reminder cadence.
 
 ## 2. Verify reporting and admission
 

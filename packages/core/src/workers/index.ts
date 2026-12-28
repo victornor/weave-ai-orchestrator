@@ -294,7 +294,12 @@ export function createWorkersService(ctx: WorkspaceContext, deps: () => CoreServ
     if (role.status !== 'active') throw new OcError('wrong_status', `role ${role.id} is ${role.status}`);
     const project = projectOf(role.projectId);
 
-    if (liveInProject(project.id) >= project.maxWorkers) throw new OcError('role_full', `project ${project.slug} is at its worker limit (${project.maxWorkers})`, { projectId: project.id });
+    const liveWorkers = liveInProject(project.id);
+    if (liveWorkers >= project.maxWorkers) {
+      throw new OcError('role_full', `project ${project.slug} is at its worker limit (${project.maxWorkers})`, {
+        projectId: project.id, projectSlug: project.slug, liveWorkers, maxWorkers: project.maxWorkers,
+      });
+    }
 
     const id = newId();
     const home = join(ctx.paths.workers, id);

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { EmployeeAsset, EmployeeAssignment, EmployeeIncident } from '@weave-ai/shared';
 import { tx } from './tickets/tx.js';
+import { IDLE_AGENT_STATUSES } from './runs/eligibility.js';
 import { newId, nowIso } from '@weave-ai/db';
 import { OcError, type Employee, type EmployeeDuty, type DutySpec, type EmployeeView } from '@weave-ai/shared';
 import { assertKnownTimezone, nextAfter } from './routines/schedule.js';
@@ -283,7 +284,7 @@ export function dispatchEmployee(ctx: WorkspaceContext, s: CoreServices, e: Empl
     }
     const a = s.workers.get(e.id);
     if (
-      a.status !== 'active' ||
+      !IDLE_AGENT_STATUSES.some(status => status === a.status) ||
       a.ticketId ||
       db.get(
         "SELECT id FROM wakeups WHERE agent_id=? AND (status='claimed' OR (status='queued' AND (not_before IS NULL OR not_before<=?)))",

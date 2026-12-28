@@ -433,6 +433,18 @@ describe('prState', () => {
     expect(state.isDraft).toBe(false);
   });
 
+  it('maps mergeable and asks gh for it (VS-1123)', async () => {
+    fakeGh(JSON.stringify({ state: 'OPEN', mergeable: 'MERGEABLE' }));
+    expect(await new GhForge().prState(home, 'https://github.com/acme/api/pull/77')).toMatchObject({ mergeable: true });
+    expect(args()).toContain('mergeable');
+    fakeGh(JSON.stringify({ state: 'OPEN', mergeable: 'CONFLICTING' }));
+    expect(await new GhForge().prState(home, 'https://github.com/acme/api/pull/77')).toMatchObject({ mergeable: false });
+    fakeGh(JSON.stringify({ state: 'OPEN', mergeable: 'UNKNOWN' }));
+    expect((await new GhForge().prState(home, 'https://github.com/acme/api/pull/77')).mergeable).toBeUndefined();
+    fakeGh(JSON.stringify({ state: 'OPEN' }));
+    expect((await new GhForge().prState(home, 'https://github.com/acme/api/pull/77')).mergeable).toBeUndefined();
+  });
+
   it('names each reported check beside the rolled-up tally (VS-481)', async () => {
     fakeGh(JSON.stringify({
       state: 'OPEN',

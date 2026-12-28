@@ -6,7 +6,8 @@ import type { ForgeAdapter } from '@weave-ai/plugin-sdk';
 import * as gitModule from '../util/git.js';
 import { git } from '../util/git.js';
 import { pullRequestFromGh } from '../forge/gh.js';
-import { MAX_RETRIGGER_ATTEMPTS, archiveOnBranch, attemptArchiveThenMerge, isFreshAgainstLanding, rebaseOntoLanding, resetNoCiStateForTests } from './archive-before-merge.js';
+import { MAX_RETRIGGER_ATTEMPTS, PUSHED_HEAD_READ_ATTEMPTS, archiveOnBranch, attemptArchiveThenMerge, isFreshAgainstLanding, rebaseOntoLanding, resetNoCiStateForTests } from './archive-before-merge.js';
+import { MergeDrift } from './merge-binding.js';
 import { SCRATCH_STALE_MS, activeScratchWorktrees, scratchBranchFrom, scratchLandWorktree, scratchRoot, sweepScratchWorktrees, type ScratchTarget } from './scratch.js';
 
 const BRANCH = 'ac/tst-1-dark-mode';
@@ -454,6 +455,130 @@ describe('archive-before-merge mechanics', () => {
       });
       expect(forge.mergePr).toHaveBeenCalledExactlyOnceWith(clone, 'https://example.com/pr/1', 'merge', sha);
       expect(authority.advance).not.toHaveBeenCalled();
+      await expectNoScratch();
+    });
+
+    it('merges a mergeable stale branch on its approved head without rewriting it (VS-1123)', async () => {
+      await pushBranchFromClone(BRANCH);
+      const approved = await head(clone, BRANCH);
+      await commit(origin, 'later.ts', 'export const later = 1;\n', 'chore: landed first');
+      await git(['fetch', 'origin'], clone);
+      const forge = fakeForge({
+        prState: vi.fn(async () => ({ state: 'open' as const, ciState: 'none' as const, mergeable: true, headSha: approved })),
+      });
+      const authority = { sha: approved, verify: vi.fn(), advance: vi.fn() };
+
+      const outcome = await attemptArchiveThenMerge({
+        clonePath: clone, branch: BRANCH, landingBranch: 'main', scratch: scratchTarget, changeName: null,
+        forge, authority, prUrl: 'https://example.com/pr/1', method: 'squash',
+      });
+      expect(outcome).toEqual({ kind: 'merged', mergeCommit: 'deadbeef', archivedAs: null });
+      expect(forge.mergePr).toHaveBeenCalledExactlyOnceWith(clone, 'https://example.com/pr/1', 'squash', approved);
+      expect(authority.advance).not.toHaveBeenCalled();
+      // No rebase, no push: the remote branch tip is still the approved head.
+      expect((await git(['ls-remote', origin, BRANCH], clone)).stdout.trim().split('\t')[0]).toBe(approved);
+      await expectNoScratch();
+    });
+
+    it('waits for a lagging forge read after an archive push and lands under the existing approval (VS-1123)', async () => {
+      await seedGadgetChange(origin, 'add-gadget', GADGET_WHY);
+      await git(['pull', 'origin', 'main'], clone);
+      await git(['checkout', '-b', BRANCH], clone);
+      await commit(clone, 'a.ts', 'export const a = 1;\n', 'feat: a');
+      await git(['push', 'origin', BRANCH], clone);
+      await git(['checkout', 'main'], clone);
+      const approved = (await git(['rev-parse', BRANCH], clone)).stdout.trim();
+      await commit(origin, 'later.ts', 'export const later = 1;\n', 'chore: landed first');
+      await git(['fetch', 'origin'], clone);
+
+      let reads = 0;
+      const forge = fakeForge({
+        prState: vi.fn(async () => {
+          reads += 1;
+          const live = (await git(['ls-remote', origin, BRANCH], clone)).stdout.trim().split('\t')[0] ?? approved;
+          // Before the push (and the first two post-push reads) the forge reports the pre-push head.
+          const headSha = reads <= 3 ? approved : live;
+          return { state: 'open' as const, ciState: 'none' as const, mergeable: true, headSha };
+        }),
+      });
+      const authority = { sha: approved, verify: vi.fn(), advance: vi.fn() };
+
+      const outcome = await attemptArchiveThenMerge({
+        clonePath: clone, branch: BRANCH, landingBranch: 'main', scratch: scratchTarget, changeName: 'add-gadget',
+        forge, authority, prUrl: 'https://example.com/pr/313', method: 'squash', headReadAttempts: 5, headReadDelayMs: 0,
+      });
+      expect(outcome).toMatchObject({ kind: 'merged', archivedAs: expect.stringContaining('add-gadget') });
+      const prepared = authority.advance.mock.calls[0]?.[0] as string;
+      expect(prepared).toMatch(/^[0-9a-f]{40}$/);
+      expect(prepared).not.toBe(approved);
+      expect(reads).toBeGreaterThan(3);
+      expect(forge.mergePr).toHaveBeenCalledExactlyOnceWith(clone, 'https://example.com/pr/313', 'squash', prepared);
+      expect(authority.verify).toHaveBeenLastCalledWith(expect.objectContaining({ headSha: prepared }));
+      await expectNoScratch();
+    });
+
+    it('returns head_pending when the forge never reports the pushed head, keeping the grant for retry (VS-1123)', async () => {
+      await pushBranchFromClone(BRANCH);
+      const approved = await head(clone, BRANCH);
+      await commit(origin, 'later.ts', 'export const later = 1;\n', 'chore: landed first');
+      await git(['fetch', 'origin'], clone);
+      const lagging = fakeForge({
+        prState: vi.fn(async () => ({ state: 'open' as const, ciState: 'none' as const, mergeable: false, headSha: approved })),
+      });
+      const authority = { sha: approved, verify: vi.fn(), advance: vi.fn() };
+      const opts = {
+        clonePath: clone, branch: BRANCH, landingBranch: 'main', scratch: scratchTarget, changeName: null,
+        prUrl: 'https://example.com/pr/1', method: 'squash', headReadAttempts: 3, headReadDelayMs: 0,
+      } as const;
+
+      const outcome = await attemptArchiveThenMerge({ ...opts, forge: lagging, authority });
+      const prepared = authority.advance.mock.calls[0]?.[0] as string;
+      expect(outcome).toEqual({ kind: 'head_pending', expectedHead: prepared, observedHead: approved });
+      expect(lagging.mergePr).not.toHaveBeenCalled();
+      expect(lagging.prState).toHaveBeenCalledTimes(3 + 2); // mergeability read, pre-push verify read, 3 read-back attempts
+      await expectNoScratch();
+
+      // The retry under the same grant sees the now-reported head and merges it.
+      const live = (await git(['ls-remote', origin, BRANCH], clone)).stdout.trim().split('\t')[0];
+      expect(live).toBe(prepared);
+      const resumed = fakeForge({
+        prState: vi.fn(async () => ({ state: 'open' as const, ciState: 'none' as const, headSha: live })),
+      });
+      const retryAuthority = { sha: prepared, verify: vi.fn(), advance: vi.fn() };
+      const second = await attemptArchiveThenMerge({ ...opts, forge: resumed, authority: retryAuthority });
+      expect(second).toEqual({ kind: 'merged', mergeCommit: 'deadbeef', archivedAs: null });
+      expect(resumed.mergePr).toHaveBeenCalledWith(clone, 'https://example.com/pr/1', 'squash', prepared);
+      expect(PUSHED_HEAD_READ_ATTEMPTS).toBeGreaterThan(1);
+    });
+
+    it('still rejects a pushed head that is neither observed nor derived from the approved revision (VS-1123)', async () => {
+      await pushBranchFromClone(BRANCH);
+      const approved = await head(clone, BRANCH);
+      await commit(origin, 'later.ts', 'export const later = 1;\n', 'chore: landed first');
+      await git(['fetch', 'origin'], clone);
+      const stranger = 'c'.repeat(40);
+      let bound = approved;
+      const authority = {
+        sha: approved,
+        verify: vi.fn((state: { headSha?: string }) => {
+          if (state.headSha !== bound) throw new MergeDrift(`untrusted head ${state.headSha ?? 'none'}`);
+        }),
+        advance: vi.fn((sha: string) => { bound = sha; }),
+      };
+      const forge = fakeForge({
+        prState: vi.fn(async () => {
+          const live = (await git(['ls-remote', origin, BRANCH], clone)).stdout.trim().split('\t')[0] ?? approved;
+          // Before the push the approved head is seen; afterwards an unrelated commit appears.
+          return { state: 'open' as const, ciState: 'none' as const, headSha: live === approved ? approved : stranger };
+        }),
+      });
+
+      await expect(attemptArchiveThenMerge({
+        clonePath: clone, branch: BRANCH, landingBranch: 'main', scratch: scratchTarget, changeName: null,
+        forge, authority, prUrl: 'https://example.com/pr/1', method: 'squash', headReadAttempts: 5, headReadDelayMs: 0,
+      })).rejects.toMatchObject({ code: 'merge_unverified' });
+      expect(authority.advance).toHaveBeenCalledTimes(1);
+      expect(forge.mergePr).not.toHaveBeenCalled();
       await expectNoScratch();
     });
 

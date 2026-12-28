@@ -13,6 +13,7 @@ interface GhPrView {
   statusCheckRollup?: GhCheck[] | null;
   headRefOid?: string;
   mergeStateStatus?: string;
+  mergeable?: string;
   isDraft?: boolean;
 }
 
@@ -104,6 +105,14 @@ function prStateOf(raw: string | undefined): 'open' | 'merged' | 'closed' {
 /** `mergeStateStatus` is an upper-case enum; the daemon reads it lowercased, and `undefined` when `gh` omits it. */
 function mergeStateOf(raw: string | undefined): ForgeMergeState | undefined {
   return raw ? (raw.toLowerCase() as ForgeMergeState) : undefined;
+}
+
+/** VS-1123: `mergeable` is `MERGEABLE` | `CONFLICTING` | `UNKNOWN`; only a definite answer is a boolean. */
+function mergeableOf(raw: string | undefined): boolean | undefined {
+  const s = (raw ?? '').toUpperCase();
+  if (s === 'MERGEABLE') return true;
+  if (s === 'CONFLICTING') return false;
+  return undefined;
 }
 
 function toPullRequest(doc: GhPr): ForgePullRequest {
@@ -263,8 +272,8 @@ export class GhForge implements ForgeAdapter {
     return r.ok;
   }
 
-  async prState(cwd: string, url: string): Promise<{ url?: string; baseRefName?: string; headRefName?: string; isCrossRepository?: boolean; state: 'open' | 'merged' | 'closed'; mergeCommit?: string; ciState?: 'pending' | 'success' | 'failure' | 'none'; checks?: { passed: number; total: number }; checkDetails?: ForgeCheck[]; headSha?: string; mergeState?: ForgeMergeState; isDraft?: boolean }> {
-    const r = await sh('gh', ['pr', 'view', url, '--json', 'state,mergeCommit,statusCheckRollup,headRefOid,mergeStateStatus,isDraft,url,baseRefName,headRefName,isCrossRepository'], { cwd, timeoutMs: 60_000, env: { NO_COLOR: '1' } });
+  async prState(cwd: string, url: string): Promise<{ url?: string; baseRefName?: string; headRefName?: string; isCrossRepository?: boolean; state: 'open' | 'merged' | 'closed'; mergeCommit?: string; ciState?: 'pending' | 'success' | 'failure' | 'none'; checks?: { passed: number; total: number }; checkDetails?: ForgeCheck[]; headSha?: string; mergeState?: ForgeMergeState; mergeable?: boolean; isDraft?: boolean }> {
+    const r = await sh('gh', ['pr', 'view', url, '--json', 'state,mergeCommit,statusCheckRollup,headRefOid,mergeStateStatus,mergeable,isDraft,url,baseRefName,headRefName,isCrossRepository'], { cwd, timeoutMs: 60_000, env: { NO_COLOR: '1' } });
     if (!r.ok) throw new OcError('internal', `gh pr view failed: ${r.stderr.trim().slice(0, 300)}`, { url });
     let doc: GhPrView;
     try { doc = JSON.parse(r.stdout) as GhPrView; } catch { throw new OcError('internal', 'gh pr view returned invalid JSON', { url }); }
@@ -279,7 +288,7 @@ export class GhForge implements ForgeAdapter {
       checks: checkTally(doc.statusCheckRollup),
       // VS-481: the same rollup, by name, so a card can say which checks are pending or failed.
       checkDetails: (doc.statusCheckRollup ?? []).map(toTimedCheck),
-      headSha: doc.headRefOid, mergeState: mergeStateOf(doc.mergeStateStatus), isDraft: doc.isDraft === true,
+      headSha: doc.headRefOid, mergeState: mergeStateOf(doc.mergeStateStatus), mergeable: mergeableOf(doc.mergeable), isDraft: doc.isDraft === true,
     };
   }
 

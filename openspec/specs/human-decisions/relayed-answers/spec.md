@@ -12,7 +12,7 @@ linked to the message they came from, and the card closes and wakes its asker as
 `weave_decision_answer` SHALL answer a decision the weaver owns exactly as it does today. For a
 decision owned by the human, it SHALL accept the answer only when the decision's kind is one an
 agent may raise — the values of `ASKABLE_DECISION_KINDS`: `question`, `concern`, and
-`gate_finding`. Every other human-owned kind — the generic `approval`, `plan_approval`,
+`gate_finding`. Secret-bearing cards SHALL refuse relay. Every other human-owned kind — the generic `approval`, `plan_approval`,
 `merge_approval`, `hire_approval`, `discard_approval`, `retry_approval`, and `action_approval` —
 SHALL be refused with the same `forbidden` error the tool already returns for a human-owned
 decision, and SHALL write nothing.
@@ -25,19 +25,19 @@ default until it is deliberately made askable.
 
 - **WHEN** the weaver calls `weave_decision_answer` on a human-owned `question`, naming the inbound
   human message the answer came from
-- **THEN** the answer is recorded against that decision
+- **THEN** the verified prose is recorded as an answer when eligible or a pending response when structured completion is required
 
 #### Scenario: A human-owned concern is recorded from the human's message
 
 - **WHEN** the weaver calls `weave_decision_answer` on a human-owned `concern`, naming the inbound
   human message the answer came from
-- **THEN** the answer is recorded against that decision
+- **THEN** the verified prose is recorded as an answer when eligible or a pending response when structured completion is required
 
 #### Scenario: A human-owned gate finding is recorded from the human's message
 
 - **WHEN** the weaver calls `weave_decision_answer` on a human-owned `gate_finding`, naming the
   inbound human message the answer came from
-- **THEN** the answer is recorded against that decision
+- **THEN** the verified prose is recorded as an answer when eligible or a pending response when structured completion is required
 
 #### Scenario: Every approval kind is refused
 
@@ -112,7 +112,7 @@ decision unchanged.
 ### Requirement: A relayed answer records the human's words verbatim and marks the author apart from the writer
 
 A relayed answer SHALL store the human's words in the decision's answer text exactly as they were
-given — not summarised, normalised, or re-worded. If the weaver also maps the answer onto one of
+given — not summarised, normalised, or re-worded. If the human explicitly selects an option on a prose-eligible card and the weaver maps the answer onto one of
 the decision's options, that option's key SHALL be recorded as well, and it SHALL be one of the
 decision's own option keys; an option the decision does not offer SHALL be refused.
 
@@ -130,7 +130,7 @@ second column when the linked message already carries it.
 
 #### Scenario: A mapped option key is stored with the words
 
-- **WHEN** the weaver records the human's answer and also maps it onto one of the decision's options
+- **WHEN** the weaver records the human's answer and maps an explicit selection onto one of the decision's options
 - **THEN** both that option's key and the human's verbatim words are stored
 
 #### Scenario: An option the decision does not offer is refused
@@ -151,7 +151,7 @@ second column when the linked message already carries it.
 
 ### Requirement: A relayed answer closes the card, wakes the asker, and is the record
 
-Recording a relayed answer SHALL behave exactly as answering the decision any other way: the
+For cards permitting free text with no required fields, recording a relayed answer SHALL behave exactly as answering the decision any other way: the
 decision SHALL leave `open` and become `answered`, a `decision.answered` event SHALL be emitted,
 and the agent that asked SHALL be woken with the answer. The decision SHALL read as the record of
 what was decided.
@@ -188,3 +188,42 @@ ticket identifier, the decision's title, and the answer it records.
 
 - **WHEN** a directly answered decision is recorded with `remember` set
 - **THEN** the line appended to `decisions.md` records it exactly as before this change
+
+### Requirement: Relay evidence and guidance
+
+Core SHALL restrict relays to the workspace weaver on open human-owned ASKABLE_DECISION_KINDS without secret inputs. It SHALL require a nonblank inbound human message in that weaver's workspace thread, no older than the decision, with compatible project scope and an unambiguous decision reference in the message or its direct outbound weaver reply target in the same thread. It SHALL use the exact stored body, refuse mismatched caller text and supplied input values, and accept a mapped option only on a prose-eligible card with explicit unambiguous evidence of that selection. Refusals SHALL have no side effects. Tool and skill guidance SHALL explain linking, message-only submission, pending versus completed results, and when to use the card.
+
+#### Scenario: Message ID alone suffices
+
+- **WHEN** a human replies to a linked plain question and the weaver supplies only the decision and message IDs
+- **THEN** the recorded answer preserves the exact stored body, writer, human authorship and source link
+
+#### Scenario: Unrelated or altered message
+
+- **WHEN** a same-workspace message lacks a link, targets another decision, conflicts with the caller transcription or fails to support a proposed key
+- **THEN** no response or answer is written
+
+#### Scenario: Protected decisions
+
+- **WHEN** a relay targets any approval or any card containing a secret field
+- **THEN** the service refuses it before recording prose, settling secrets or acting on an approval
+
+### Requirement: Prose on mandatory structured decisions remains a response
+
+When any input is required or free text is disabled, a verified prose relay SHALL preserve the exact words and provenance as a separate readable response and return an explicitly pending outcome. It SHALL leave the decision open with answer fields untouched, without supplying choices, granting consent, dismissing, remembering an answer or emitting answer events or wakes. Only explicit completion or dismissal by the human SHALL count as such. Later resolution SHALL retain response history.
+
+#### Scenario: Provider confirmation declined
+
+- **WHEN** the human declines provider contact and asks for alternatives without the required explanation and product reference
+- **THEN** the response is preserved once even after retry and confirmation remains unset
+
+#### Scenario: Definitions rejected and later dismissed
+
+- **WHEN** the human rejects the two audience categories without selecting periods
+- **THEN** neither choice nor an option key is recorded and the card remains open
+- **AND** later explicit dismissal retains the response and results in the usual withdrawn state and dismissed wake without an answer
+
+#### Scenario: Affirmative prose lacks required values
+
+- **WHEN** a human expresses agreement without completing mandatory fields
+- **THEN** the response stays pending until the human resolves the card and a later valid submission records only the submitted values

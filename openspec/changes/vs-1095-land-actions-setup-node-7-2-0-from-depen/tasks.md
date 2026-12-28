@@ -1,7 +1,7 @@
 ## 1. Prepare the dependency update
 
-- [ ] 1.1 Refresh main and recheck PR #37 metadata, exact diff, upstream tag and applicable workflow pins. Confirm the change still needs delivery and applies cleanly.
-- [ ] 1.2 Apply the equivalent full-SHA update to the five setup-node steps on the managed branch and verify the resulting diff preserves the existing workflow inputs and jobs.
+- [x] 1.1 Refresh main and recheck PR #37 metadata, exact diff, upstream tag and applicable workflow pins. Confirm the change still needs delivery and applies cleanly.
+- [x] 1.2 Apply the equivalent full-SHA update to the five setup-node steps on the managed branch and verify the resulting diff preserves the existing workflow inputs and jobs.
 
 ## 2. Verify and deliver
 

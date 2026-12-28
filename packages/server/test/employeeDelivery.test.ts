@@ -39,6 +39,7 @@ it.each(['uninterrupted', 'pending', 'dispatched'])('delivers later duties after
       await (services.dispatcher as CoreDispatcher).drain();
     };
     const queue = () => db.all<{ id: string; status: string }>('SELECT id,status FROM employee_queue WHERE employee_id=? ORDER BY id', [id]);
+    // Boot recovery may also wake the weaver on the shared fake runtime.
     const starts = () => runtime.inputs
       .filter(input => db.get('SELECT id FROM runs WHERE id=? AND agent_id=?', [input.runId, id]))
       .map(input => db.get<{ id: string }>(
@@ -53,7 +54,7 @@ it.each(['uninterrupted', 'pending', 'dispatched'])('delivers later duties after
        WHERE a.id=?`, [id],
     )).toEqual({ result: 'failed', wake: 'failed', agent: 'error' });
     loop.tick();
-    const [failed] = queue();
+    const failed = queue()[0]!;
     expect(failed.status).toBe('failed');
     const obsolete = schedule('Obsolete');
     await fire(obsolete, 1);
@@ -87,19 +88,19 @@ it.each(['uninterrupted', 'pending', 'dispatched'])('delivers later duties after
       ctx.config.defaults.maxConcurrentRuns = 1;
       const { active } = runState(ctx);
       active.set('busy', {
-        runId: 'busy', agentId: h.conductorId, startedAt: Date.now(), pid: null, cancel: async () => { },
+        runId: 'busy', agentId: h.conductorId, startedAt: Date.now(), pid: null, cancel: async () => {},
       });
       try {
         await run();
         expect(starts()).toEqual([failed.id]);
-        expect(queue()[2].status).toBe('dispatched');
+        expect(queue()[2]?.status).toBe('dispatched');
       } finally {
         active.delete('busy');
       }
     }
     if (restart === 'dispatched') {
       loop.tick();
-      expect(queue()[2].status).toBe('dispatched');
+      expect(queue()[2]?.status).toBe('dispatched');
     }
     if (restart !== 'uninterrupted') {
       await loop.stop();

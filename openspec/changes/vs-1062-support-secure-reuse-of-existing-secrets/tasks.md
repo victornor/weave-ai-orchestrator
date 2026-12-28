@@ -7,4 +7,4 @@
 
 - [x] 2.1 Add reuseSecretKeys to weave_decision_answer schema, forwarding and guidance using VS-1015 input keys. Reject misuse before relay dispatch. Exercise the tool with a worker question and verify the resulting answer and wake.
 - [x] 2.2 Verify synthetic credential redaction across responses, errors, persisted decisions, activity, events, wake payloads and available log captures. Assert unchanged bindings and store on success and failure, plus unchanged legacy secret entry and approval behavior.
-- [ ] 2.3 Run focused tests, repository lint and the core/server and UI suites sequentially with at most four workers. Record each suite block separately.
+- [x] 2.3 Run focused tests, repository lint and the core/server and UI suites sequentially with at most four workers. Record each suite block separately.

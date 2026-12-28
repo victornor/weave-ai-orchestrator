@@ -33,14 +33,14 @@ async function boot() {
     workspaceId: harness.workspaceId, runId: 'run_1', agentId: harness.conductorId, agentKind: 'weaver',
     projectId: harness.projectId, ticketId: null, roleId: null,
   });
-  const ask = async (input: Record<string, unknown>): Promise<ToolResponse> => {
-    const res = await app.fetch(new Request(`http://127.0.0.1/api/w/${harness.workspaceId}/agent/tools/weave_ask`, {
+  const ask = async (input: Record<string, unknown>, tool = 'weave_ask'): Promise<ToolResponse> => {
+    const res = await app.fetch(new Request(`http://127.0.0.1/api/w/${harness.workspaceId}/agent/tools/${tool}`, {
       method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
       body: JSON.stringify({ input }),
     }));
     return res.json() as Promise<ToolResponse>;
   };
-  return { ask, services };
+  return { ask, services, harness };
 }
 
 const choices = (...keys: string[]) => keys.map((k) => ({ key: k, label: k.toUpperCase() }));
@@ -82,4 +82,29 @@ describe('weave_ask inputs through the real decisions service (VS-803)', () => {
 
     expect(services.decisions.list()).toHaveLength(0);
   });
+});
+
+it('answers a worker question through weave_decision_answer using only a declared secret key', async () => {
+  const { ask, services, harness: h } = await boot();
+  const human = { kind: 'human' as const, id: 'op1' };
+  const t = services.tickets.create(human, { projectId: h.projectId, kind: 'task', title: 'Handoff', assigneeRoleId: h.roleId });
+  const worker = h.addWorker(t.id);
+  const name = 'HANDOFF_TEST_KEY';
+  const value = 'synthetic-handoff-value';
+  services.secrets.put(human, { name }, value);
+  h.db.update('roles', h.roleId, { secretsJson: [name] });
+  const { id } = services.decisions.create({ kind: 'agent', id: worker }, {
+    ticketId: t.id, askedByAgentId: worker, kind: 'question', title: 'Handoff',
+    inputs: [{ key: 'token', label: 'Token', type: 'secret', required: true, secretName: name }],
+  });
+  const request = { id, reuseSecretKeys: ['token'] };
+  const relay = await ask({ ...request, relayMessageId: 'message' }, 'weave_decision_answer');
+  expect(relay.error?.code).toBe('forbidden');
+  const mixed = await ask({ ...request, inputs: { token: value } }, 'weave_decision_answer');
+  expect(mixed.ok).toBe(false);
+  expect(services.decisions.get(id).status).toBe('open');
+  const result = await ask(request, 'weave_decision_answer');
+  expect(result).toMatchObject({ ok: true, data: { answerInputs: { token: name } } });
+  expect(JSON.stringify([relay, mixed, result])).not.toContain(value);
+  expect(services.secrets.value(name)).toBe(value);
 });

@@ -26,6 +26,10 @@ export function createSecretsService(ctx: WorkspaceContext, store: SecretStore =
     return db.get<SecretRow>('SELECT id, name, env_var_name, scope, scope_id FROM secrets WHERE workspace_id = ? AND name = ?', [ws, name]);
   }
 
+  function metadata(r: SecretRow): WorkspaceSecret {
+    return { name: r.name, envVarName: r.envVarName, scope: r.scope as WorkspaceSecret['scope'], scopeId: r.scopeId, hasValue: store.has(r.name) };
+  }
+
   return {
     put(actor: Actor, input, value: string): WorkspaceSecret {
       const name = input.name.trim();
@@ -51,7 +55,12 @@ export function createSecretsService(ctx: WorkspaceContext, store: SecretStore =
     list(): WorkspaceSecret[] {
       return db
         .all<SecretRow>('SELECT id, name, env_var_name, scope, scope_id FROM secrets WHERE workspace_id = ? ORDER BY name', [ws])
-        .map((r) => ({ name: r.name, envVarName: r.envVarName, scope: r.scope as WorkspaceSecret['scope'], scopeId: r.scopeId, hasValue: store.has(r.name) }));
+        .map(metadata);
+    },
+
+    metadata(name: string): WorkspaceSecret | null {
+      const entry = row(name);
+      return entry ? metadata(entry) : null;
     },
 
     has(name: string): boolean {

@@ -5,4 +5,4 @@
 
 ## 2. Verify and deliver
 
-- [ ] 2.1 Open the managed PR referencing #37 and verify the four CI checks on the delivery revision before requesting review. The landing phase will verify any further revision, then report the landed SHA and PR #37 disposition.
+- [x] 2.1 Open the managed PR referencing #37 and verify the four CI checks on the delivery revision before requesting review. The landing phase will verify any further revision, then report the landed SHA and PR #37 disposition.

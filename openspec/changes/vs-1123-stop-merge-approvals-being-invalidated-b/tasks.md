@@ -25,4 +25,4 @@
 ## 5. Documentation and validation
 
 - [x] 5.1 Update `docs/PLAN.md` §11.4 landing description and `skills/weave-ai-worker/references/delivery.md` if the operator/worker contract text changed (behind-but-mergeable heads merge without rewrite; one approval covers daemon preparation push; stale local ref does not block card refresh); verify the docs match the implemented behavior.
-- [ ] 5.2 Run `pnpm lint`, `pnpm typecheck` and the affected core test files, then the full suite once in the foreground and record both suite blocks in the report.
+- [x] 5.2 Run `pnpm lint`, `pnpm typecheck` and the affected core test files, then the full suite once in the foreground and record both suite blocks in the report.

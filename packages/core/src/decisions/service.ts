@@ -33,7 +33,10 @@ export function createDecisionsService(ctx: WorkspaceContext, deps: () => CoreSe
   function get(id: string): Decision {
     const d = find(id);
     if (!d) throw new OcError('not_found', `decision ${id} not found`);
-    return d;
+    const responses = db.all<NonNullable<Decision['responses']>[number]>(
+      'SELECT message_id, body, recorded_by, recorded_at FROM decision_responses WHERE decision_id = ? ORDER BY recorded_at, rowid', [id],
+    );
+    return responses.length ? { ...d, responses } : d;
   }
   function conductorId(): string | null {
     return db.get<{ id: string }>("SELECT id FROM agents WHERE workspace_id = ? AND kind = 'weaver'", [ws])?.id ?? null;
@@ -670,24 +673,44 @@ export function createDecisionsService(ctx: WorkspaceContext, deps: () => CoreSe
    * fact) is the pattern `threads.message()` already uses: an unknown id and a row from another
    * workspace come back as one `not_found`.
    */
-  function validateRelayMessage(actor: Actor, d: Decision, messageId: string): { id: string } {
+  function validateRelayMessage(actor: Actor, d: Decision, messageId: string) {
     if (actor.kind !== 'agent' || !actor.id || actor.id !== conductorId()) {
       throw new OcError('forbidden', "only the workspace weaver can record an answer from the human's message");
     }
     if (d.owner !== 'human') {
       throw new OcError('validation', `decision ${d.id} is owned by the weaver and is answered directly`);
     }
-    const m = db.get<{ id: string; direction: string; authorKind: string }>(
-      `SELECT m.* FROM thread_messages m
+    if (!(ASKABLE_DECISION_KINDS as readonly string[]).includes(d.kind) || d.inputs.some(i => i.type === 'secret')) {
+      throw new OcError('forbidden', 'approvals and secret inputs require the human card');
+    }
+    const m = db.get<{
+      id: string; direction: string; authorKind: string; body: string; createdAt: string;
+      agentId: string; projectId: string | null; replyToMessageId: string | null;
+      prompt: string | null; promptProject: string | null;
+    }>(
+      `SELECT m.*, t.agent_id, p.body AS prompt, p.project_id AS prompt_project FROM thread_messages m
+         LEFT JOIN thread_messages p ON p.id = m.reply_to_message_id AND p.thread_id = m.thread_id
+           AND p.direction = 'outbound' AND p.author_kind = 'agent' AND p.author_id = ?
+           AND p.created_at >= ? AND p.created_at <= m.created_at
          JOIN channel_threads t ON t.id = m.thread_id
          JOIN channels c ON c.id = t.channel_id
         WHERE m.id = ? AND c.workspace_id = ?`,
-      [messageId, ws],
+      [actor.id, d.createdAt, messageId, ws],
     );
     if (!m) throw new OcError('not_found', `relay message ${messageId} not found in this workspace`);
     if (m.direction !== 'inbound') throw new OcError('validation', 'a relayed answer must name an inbound message from the human');
     if (m.authorKind !== 'human') throw new OcError('validation', 'a relayed answer must name a message authored by the human');
-    return m;
+    if (m.agentId !== actor.id || m.createdAt < d.createdAt || (m.replyToMessageId && m.prompt == null)
+      || new Set([d.projectId, m.projectId, m.promptProject].filter(Boolean)).size > 1) {
+      throw new OcError('validation', 'message is outside this decision context');
+    }
+    const marker = /\[decision:([^\]]*)\]/g;
+    const refs = [m.body, m.prompt ?? ''].flatMap(body => Array.from(body.matchAll(marker), match => match[1]));
+    const selection = m.body.replace(marker, ' ').trim();
+    if (!selection || !refs.length || refs.some(ref => ref !== d.id)) {
+      throw new OcError('validation', 'reply to a linked prompt or include [decision:<id>] with the response');
+    }
+    return { id: m.id, body: m.body, selection, recordedBy: actor.id };
   }
 
   async function answer(
@@ -712,7 +735,26 @@ export function createDecisionsService(ctx: WorkspaceContext, deps: () => CoreSe
     }
     // VS-310: enforced here, not only in the tool's `scope: 'weaver'`, so no future caller can
     // fabricate a relay. Validated before any write and before the side effects below.
-    const relayFrom = ans.relayFromMessageId ? validateRelayMessage(actor, d, ans.relayFromMessageId) : null;
+    const relayFrom = ans.relayFromMessageId !== undefined ? validateRelayMessage(actor, d, ans.relayFromMessageId) : null;
+    if (relayFrom) {
+      if (ans.text !== undefined && ans.text !== relayFrom.body) throw new OcError('validation', 'relay text differs from the original message');
+      if (Object.keys(ans.inputs ?? {}).length) throw new OcError('validation', 'complete inputs on the card');
+      if (!d.allowFreeText || d.inputs.some(i => i.required)) {
+        if (ans.key !== undefined) throw new OcError('validation', 'complete required choices on the card');
+        return tx(db, () => {
+          if (find(id)?.status !== 'open') throw new OcError('wrong_status', 'decision is no longer open');
+          db.run(`INSERT INTO decision_responses (decision_id, message_id, body, recorded_by, recorded_at)
+                  VALUES (?, ?, ?, ?, ?) ON CONFLICT(message_id) DO NOTHING`,
+            [id, relayFrom.id, relayFrom.body, relayFrom.recordedBy, nowIso()]);
+          return get(id);
+        });
+      }
+      if (ans.key !== undefined) {
+        const matches = d.options.filter(o => o.key === relayFrom.selection || o.label === relayFrom.selection);
+        if (matches.length !== 1 || matches[0]?.key !== ans.key) throw new OcError('validation', 'message must explicitly select the declared option');
+      }
+      ans = { ...ans, text: relayFrom.body };
+    }
     // VS-266 / VS-281 / VS-474: an approving answer on a still-open review-carrying decision is held
     // in three cases. The weaver marked `concerns` (VS-266 — every actor, including the system actor,
     // so an unattended merge cannot silently override a stated objection). Or the weaver has not

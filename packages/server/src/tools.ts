@@ -1166,7 +1166,7 @@ export const TOOLS: ToolDef[] = [
       reuseSecretKeys: z.array(z.string().min(1)).min(1).optional(),
       relayMessageId: z.string().min(1).optional(),
     }),
-    description: 'Answer a decision you own. For a decision carrying inputs, pass `inputs` as a map keyed by input key with string or string-array values; required fields and declared choices are validated, and the worker receives the recorded `answerInputs` map. For a worker question you own, pass reuseSecretKeys as a list of declared secret input keys already bound to the worker. Use inputs only for non-secret fields alongside reuse. Never pass a credential or put its name in inputs to request reuse. A human-owned `question`, `concern` or `gate_finding` may instead be recorded from the human\'s own words: pass `relayMessageId` naming the inbound human thread message the answer came from, and their words are kept verbatim, marked as relayed, and linked to that message. A plan, merge, hire, discard, retry or action approval is never recordable this way — however the human phrased it in chat, it still needs their own tap.',
+    description: 'Answer a decision you own with a key, text or inputs keyed by field (string or string array). Required fields and choices are validated and sent as answerInputs. For a worker question you own, pass reuseSecretKeys as a list of declared secret input keys already bound to the worker. Use inputs only for non-secret fields alongside reuse. Never pass a credential or put its name in inputs to request reuse. For human-owned question, concern or gate_finding, send id and relayMessageId alone. The server reads verbatim inbound human prose linked by [decision:<id>] in the message or the weaver prompt it replies to. Only map a key for an exact, unambiguous selection on a prose card. Never infer consent or supply inputs. Required fields or disabled free text return relayOutcome=pending and leave the card open for human completion or dismissal. Only answered closes it. Use the card for unlinked replies, approvals and secrets.',
     handler: async (ctx, i) => {
       const d = svc(ctx).decisions.get(i.id);
       if (i.reuseSecretKeys && (i.relayMessageId || d.owner !== 'weaver' || d.kind !== 'question')) {
@@ -1178,7 +1178,8 @@ export const TOOLS: ToolDef[] = [
         if (!(ASKABLE_DECISION_KINDS as readonly string[]).includes(d.kind)) throw new OcError('forbidden', `decision ${i.id} is owned by the human`);
         if (!i.relayMessageId) throw new OcError('validation', `recording ${d.kind} "${d.title}" from the human's words requires the id of the message it came from`);
         if (i.inputs && Object.keys(i.inputs).length) throw new OcError('validation', `decision ${i.id} is human-owned and its inputs must be answered on the card`);
-        return svc(ctx).decisions.answer(ctx.actor, i.id, { key: i.key, text: i.text, remember: i.remember, relayFromMessageId: i.relayMessageId });
+        const result = await svc(ctx).decisions.answer(ctx.actor, i.id, { key: i.key, text: i.text, remember: i.remember, relayFromMessageId: i.relayMessageId });
+        return { ...result, relayOutcome: result.status === 'open' ? 'pending' : 'answered' };
       }
       if (i.relayMessageId) throw new OcError('validation', `decision ${i.id} is yours to answer directly; a relay names a message from the human`);
       return svc(ctx).decisions.answer(ctx.actor, i.id, { key: i.key, text: i.text, remember: i.remember, inputs: i.inputs, reuseSecretKeys: i.reuseSecretKeys });

@@ -165,6 +165,8 @@ export interface Decision {
    * human's own tap.
    */
   relayedFromMessageId: string | null;
+  /** Human prose recorded while awaiting structured completion. Included on detail reads. */
+  responses?: Array<{ messageId: string; body: string; recordedBy: string; recordedAt: string }>;
 }
 /** A workspace secret as any surface may see it (VS-92): the name, where it is exposed, and whether a value is held. Never the value. */
 export interface WorkspaceSecret { name: string; envVarName: string; scope: E.SecretScope; scopeId: string | null; hasValue: boolean }

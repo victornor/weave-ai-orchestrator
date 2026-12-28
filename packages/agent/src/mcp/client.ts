@@ -1,7 +1,9 @@
-import { MCP_SERVER_NAME } from '@weave-ai/shared';
 import { McpHttpClient } from './http.js';
 import { McpStdioClient } from './stdio.js';
 import type { McpImagePart, McpToolResult } from './result.js';
+
+// The agent child runs from source before workspace packages are built.
+const MCP_SERVER_NAME: typeof import('@weave-ai/shared').MCP_SERVER_NAME = 'weave-ai';
 
 export type { McpImagePart, McpToolResult };
 

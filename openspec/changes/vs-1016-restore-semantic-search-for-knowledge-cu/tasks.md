@@ -11,4 +11,4 @@
 ## 3. Verify caller behavior
 
 - [x] 3.1 Exercise project curation and weaver tool calls with synthetic notes. Assert ranked paraphrase hits, project isolation, keyword fallback hits and status before and after recovery.
-- [ ] 3.2 Run a packaged real-model smoke check with sqlite-vec from an empty cache and a fresh offline process. Record results for both callers, run lint and the capped suites sequentially, and document any verification gaps.
+- [x] 3.2 Run a packaged real-model smoke check with sqlite-vec from an empty cache and a fresh offline process. Record results for both callers, run lint and the capped suites sequentially, and document any verification gaps.

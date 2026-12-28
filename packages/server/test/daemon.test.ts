@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from 'no
 import { tmpdir, homedir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import YAML from 'yaml';
 import { workspaceLoader, initLogger } from '@weave-ai/core';
 import { pluginSpecifier, startDaemon, resolveIsolation, type DaemonHandle } from '../src/daemon.js';
@@ -59,6 +59,35 @@ describe('startDaemon', () => {
     expect(existsSync(pidFile)).toBe(false);
     daemon = null;
   }, 30_000);
+
+  it('caches native fetch bytes at the quantized model path after listener startup', async () => {
+    const configDir = mkdtempSync(join(tmpdir(), 'ac-model-'));
+    const wsDir = mkdtempSync(join(tmpdir(), 'ac-ws-'));
+    dirs = [configDir, wsDir];
+    await workspaceLoader.initWorkspace(wsDir, { id: 'model', name: 'Model', ticketPrefix: 'MDL' });
+    workspaceLoader.writeRegistry({ workspaces: [{ id: 'model', path: wsDir }] }, configDir);
+    daemon = await startDaemon({ configDir, listen: '127.0.0.1:0', demo: true });
+
+    // Transformers captures fetch on first import. Use Node's real response constructor
+    // even if the server adapter replaced global.Response. No network or real weights.
+    const nativeFetch = globalThis.fetch;
+    const weights = 'test-onnx-bytes';
+    const mock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      const file = String(url).split('/').pop();
+      if (file === 'config.json') return nativeFetch('data:application/json,' + encodeURIComponent('{"model_type":"bert"}'));
+      if (file === 'model_quantized.onnx') return nativeFetch('data:application/octet-stream,' + weights);
+      return new Response(null, { status: 404 });
+    });
+    try {
+      // ONNX rejects the sentinel. The real loader must have persisted it before that point.
+      const knowledge = daemon.workspaces.get('model')!.services.knowledge;
+      await expect(knowledge.semanticSearch('backup', null, 1)).rejects.toMatchObject({ code: 'unavailable' });
+      const path = join(configDir, 'embedding-models', 'Xenova', 'bge-small-en-v1.5', 'onnx', 'model_quantized.onnx');
+      expect(readFileSync(path, 'utf8')).toBe(weights);
+    } finally {
+      mock.mockRestore();
+    }
+  });
 
   it('drains the ticket service before it closes the workspace database', async () => {
     const configDir = mkdtempSync(join(tmpdir(), 'ac-cfg-'));

@@ -120,10 +120,12 @@ export function loadSqliteVecExtension(db: Db): void {
 /** The real embedder: `@huggingface/transformers` in-process, cached on disk, no API key. */
 export async function createTransformersEmbedder(cacheDir: string): Promise<Embedder> {
   const { pipeline, env } = await import('@huggingface/transformers');
+  // Transformers 4.3 discovers tokenizer metadata via the default cache before
+  // forwarding per-load options. Keep discovery and ONNX in the same daemon cache.
   env.cacheDir = cacheDir;
   env.allowRemoteModels = true;
   type FeatureExtractor = (texts: string[], opts: { pooling: 'cls'; normalize: boolean }) => Promise<{ tolist(): number[][] }>;
-  const extractor = (await pipeline('feature-extraction', EMBEDDING_MODEL, { dtype: EMBEDDING_DTYPE })) as unknown as FeatureExtractor;
+  const extractor = (await pipeline('feature-extraction', EMBEDDING_MODEL, { dtype: EMBEDDING_DTYPE, cache_dir: cacheDir })) as unknown as FeatureExtractor;
   return {
     dim: EMBEDDING_DIM,
     model: EMBEDDING_MODEL,
@@ -136,6 +138,30 @@ export async function createTransformersEmbedder(cacheDir: string): Promise<Embe
 
 function messageOf(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+// The reason reaches agents and logs. Never forward arbitrary loader messages (signed URLs,
+// headers or response bodies). Only echo a known diagnostic or an allowlisted system code.
+function modelLoadFailure(error: unknown, cacheDir: string): string {
+  const prefix = `Embedding model ${EMBEDDING_MODEL}`;
+  const err = error as NodeJS.ErrnoException | undefined;
+  const code = err?.code ?? (err?.cause as NodeJS.ErrnoException | undefined)?.code;
+  if (code && ['EACCES', 'EPERM', 'EROFS', 'ENOSPC', 'EDQUOT', 'ENOTDIR', 'EEXIST'].includes(code)) {
+    return `${prefix} cache access failed (${code}). Check embedding-models write access and free space`;
+  }
+  if (err?.message === 'Unable to get model file path or buffer.') {
+    return `${prefix} cache resolution failed. Unable to get model file path or buffer. Check native fetch compatibility and cache write access`;
+  }
+  if (code === 'ERR_MODULE_NOT_FOUND' || code === 'MODULE_NOT_FOUND' || code === 'ERR_DLOPEN_FAILED') {
+    return `${prefix} runtime import failed (${code}). Verify the installed Transformers and ONNX runtime packages`;
+  }
+  if (!existsSync(join(cacheDir, EMBEDDING_MODEL, 'onnx', 'model_quantized.onnx')) ||
+      !existsSync(join(cacheDir, EMBEDDING_MODEL, 'config.json')) ||
+      !existsSync(join(cacheDir, EMBEDDING_MODEL, 'tokenizer_config.json')) ||
+      !existsSync(join(cacheDir, EMBEDDING_MODEL, 'tokenizer.json'))) {
+    return `${prefix} download or cache population failed. Check Hugging Face connectivity and embedding-models write access`;
+  }
+  return `${prefix} initialization failed. Check cached model files and ONNX runtime compatibility`;
 }
 
 interface FileRow { id: string; projectId: string | null; scope: KnowledgeScope; path: string }
@@ -190,9 +216,9 @@ export function createEmbeddingIndex(ctx: WorkspaceContext, opts: EmbeddingIndex
     } catch (e) {
       failedAttempts += 1;
       failedAt = now();
-      modelFailure = `the embedding model could not be loaded (${messageOf(e)})`;
+      modelFailure = modelLoadFailure(e, cacheDir);
       log.warn(
-        { err: messageOf(e), model: EMBEDDING_MODEL, cacheDir, attempt: failedAttempts, retryInMs: retryDelayMs() },
+        { err: modelFailure, model: EMBEDDING_MODEL, cacheDir, attempt: failedAttempts, retryInMs: retryDelayMs() },
         'semantic search unavailable: model failed to load; keyword search is unaffected',
       );
       return null;

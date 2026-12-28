@@ -179,6 +179,18 @@ describe('knowledge embeddings (VS-493)', () => {
       expect(failing.semanticStatus().reason).toContain('Unable to get model file path or buffer.');
     });
 
+    it('reports an actionable download failure without exposing the original response', async () => {
+      const failing = createKnowledgeService(h.ctx, h.deps, {
+        loadExtension: udfLoad,
+        loadEmbedder: async () => { throw new Error('https://host/?token=secret'); },
+      });
+      knowledge.note(WORKER, 'project', 'Learnings', 'Quartz deployment runs nightly.', h.projectId);
+      await expect(failing.semanticSearch('release', h.projectId, 5)).rejects.toThrow(/connectivity.*weave_knowledge_search/);
+      expect(failing.semanticStatus().reason).toContain('Xenova/bge-small-en-v1.5');
+      expect(failing.semanticStatus().reason).not.toContain('secret');
+      expect(failing.search('Quartz', h.projectId)[0]?.ref).toContain('projects/api/');
+    });
+
     it('retries a failed model load after the cooldown and recovers without a restart', async () => {
       let clock = 0;
       let calls = 0;
@@ -228,13 +240,18 @@ describe('knowledge embeddings (VS-493)', () => {
         retryBaseMs: 1_000,
         loadEmbedder: async () => {
           calls += 1;
-          if (calls === 1) throw new Error('boom');
+          if (calls === 1) throw Object.assign(new Error('https://host/?token=secret'), { code: 'EACCES' });
           return fakeEmbed;
         },
       });
 
       await expect(index.search('anything', { projectId: null, limit: 5 })).rejects.toMatchObject({ code: 'unavailable' });
-      expect(warnings.at(-1)).toMatchObject({ err: 'boom', attempt: 1, retryInMs: 1_000 });
+      expect(warnings.at(-1)).toMatchObject({
+        err: index.status().reason, cacheDir: join(h.ctx.daemonConfigDir, 'embedding-models'), attempt: 1, retryInMs: 1_000,
+      });
+      expect(index.status().reason).toContain('cache access failed (EACCES)');
+      expect(index.status().reason).toContain('write access');
+      expect(JSON.stringify(warnings)).not.toContain('secret');
 
       clock = 1_000;
       await index.search('anything', { projectId: null, limit: 5 });

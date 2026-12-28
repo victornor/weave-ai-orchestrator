@@ -4,6 +4,7 @@ import type { WorkspaceContext } from '../context.js';
 import type { CoreServices, Dispatcher } from '../api.js';
 import { executeRun } from './engine.js';
 import { runState } from './active.js';
+import { IDLE_AGENT_STATUSES } from './eligibility.js';
 import { modelSettingFor, modelsFor } from '../models/resolve.js';
 import { flattenWakes } from '../prompts/index.js';
 import { refreshQueuedDigests } from '../supervisor/pendingReview.js';
@@ -12,8 +13,6 @@ export interface CoreDispatcher extends Dispatcher {
   /** Await every run this dispatcher started (tests and shutdown). */
   drain(): Promise<void>;
 }
-
-const IDLE_AGENT_STATUSES = ['active', 'error'];
 
 /**
  * The run a claim is retrying, taken from the wakes it claims. Every producer of a retry — the

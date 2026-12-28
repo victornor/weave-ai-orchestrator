@@ -10,4 +10,4 @@
 
 ## 3. Verify integration
 
-- [ ] 3.1 Run lint and the core/server and UI suites sequentially with capped parallelism. Record both result blocks and the synthetic causal trace on the ticket, distinguishing any unverified incident details.
+- [x] 3.1 Run lint and the core/server and UI suites sequentially with capped parallelism. Record both result blocks and the synthetic causal trace on the ticket, distinguishing any unverified incident details.

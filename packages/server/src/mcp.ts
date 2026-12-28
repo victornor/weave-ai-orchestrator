@@ -75,7 +75,7 @@ function toolResponse(name: string, result: ToolResult<unknown>) {
 
 /** Build the MCP server exposing exactly the tools this run's agent may call — core tools plus this workspace's own plugin tools (VS-334). */
 export function createMcpServer(ctx: ToolCtx, version: string, trace = requestTrace(ctx.claims.runId)): Server {
-  const defs = toolListFor(ctx.claims.agentKind, ctx.ws, ctx.claims.firstTurn, ctx.claims.agentId);
+  const defs = toolListFor(ctx.claims.agentKind, ctx.ws, ctx.claims.firstTurn, ctx.claims.agentId, ctx.claims.projectId);
   const server = new Server({ name: MCP_SERVER_NAME, version }, { capabilities: { tools: {} } });
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: defs.map((d) => ({ name: d.name, description: d.description, inputSchema: d.inputSchema })),

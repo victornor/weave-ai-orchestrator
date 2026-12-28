@@ -8,6 +8,17 @@ import { assertKnownTimezone, nextAfter } from './routines/schedule.js';
 import type { WorkspaceContext } from './context.js';
 import type { CoreServices } from './api.js';
 
+export function employeeAccess(e: Employee) {
+  return {
+    propose: e.state === 'active' && e.profile.tickets !== 'observe',
+    manageDuties: e.state === 'active' && e.profile.manageDuties,
+  };
+}
+
+export function visiblePluginTools(ctx: WorkspaceContext, kind: import('@weave-ai/shared').AgentKind) {
+  return ctx.plugins.tools.filter(t => t.scope === 'all' || t.scope === kind);
+}
+
 export function employee(ctx: WorkspaceContext, id: string): Employee {
   const row = ctx.db.get<Employee>('SELECT * FROM employees WHERE id=?', [id]);
   if (!row) throw new OcError('not_found', 'Employee not found');

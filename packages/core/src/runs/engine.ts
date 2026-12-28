@@ -563,7 +563,7 @@ export async function executeRun(ctx: WorkspaceContext, deps: () => CoreServices
     // 3. build the turn prompt
     const policy = sessionPolicyFor(agent, role);
     // VS-542: a changed tool contract retires the session so the runtime fetches the current schema.
-    const turnSession = sessions.forTurn({ id: agent.id, kind: agent.kind, runtimeId: setting.runtime }, policy, ctx.toolContractHash?.(agent.kind));
+    const turnSession = sessions.forTurn({ id: agent.id, kind: agent.kind, runtimeId: setting.runtime }, policy, ctx.toolContractHash?.(agent.kind, agent.id));
     // VS-659: how an image attachment reaches this run's model, decided once here and used by both the
     // prompt and — through the run token — `weave_inbox`, so the two cannot disagree.
     const imageInput = imageAttachmentForm(ctx, setting.runtime, setting.model ?? null);

@@ -556,7 +556,7 @@ export function createWorkersService(ctx: WorkspaceContext, deps: () => CoreServ
       await renderHome(ctx, deps, agent);
       ctx.db.update('agents', id, { status: 'active', updatedAt: nowIso() });
       const setting = modelSettingFor(modelsFor(ctx), 'session', null, { workerModelId: optionId });
-      sessions.forTurn({ id, kind: 'session', runtimeId: setting.runtime }, 'persistent', ctx.toolContractHash?.('session'));
+      sessions.forTurn({ id, kind: 'session', runtimeId: setting.runtime }, 'persistent', ctx.toolContractHash?.('session', id));
 
       const created = get(id);
       recordActivity(ctx.db, ctx.workspaceId, actor, 'worker.spawn', 'agent', id, { roleId: role.id, projectId: project.id, kind: 'session' });

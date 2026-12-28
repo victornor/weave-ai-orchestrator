@@ -1,3 +1,5 @@
+import type { CoreDispatcher } from '../../core/src/runs/dispatcher.js';
+import { toolContractProvider } from '../src/tool-contract.js';
 import { ChannelManager } from '../src/channels.js';
 import { Db, newId } from '@weave-ai/db';
 import { announceRestart } from '../src/restart-notice.js';
@@ -9,7 +11,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createCore, initLogger, type CoreServices } from '@weave-ai/core';
+import { createCore, initLogger, queueAssignment, type CoreServices } from '@weave-ai/core';
 import { DaemonConfigSchema } from '@weave-ai/shared';
 import { FakeRuntime } from '@weave-ai/runtime-sdk';
 import { makeHarness } from '../../core/src/testing/context.js';
@@ -255,6 +257,139 @@ describe('real core services over HTTP', () => {
     }));
     expect(overridden.status).toBe(200);
     expect(services.tickets.get(ticket.id).status).toBe('merging');
+  });
+
+  it('uses the launched employee identity for scheduled tool discovery and refresh', async () => {
+    const { deps, harness, runtime } = boot();
+    const { ctx, projectId, db } = harness;
+    ctx.toolContractHash = toolContractProvider(runtime);
+    const fake = new FakeRuntime();
+    ctx.registries.runtimes.set('fake', fake);
+    ctx.config.models = { weaver: { runtime: 'fake', model: null }, workers: { runtime: 'fake', model: null }, workerOptions: [] };
+    const app = createApp(deps);
+    const base = `http://127.0.0.1/api/w/${harness.workspaceId}`;
+    const hired = await app.request(base + '/employees/new/settings', {
+      method: 'POST', headers: H, body: JSON.stringify({
+        projectId, profile: { name: 'Ops', position: 'Ops', instructions: 'Monitor exports' },
+      }),
+    });
+    expect(hired.status).toBe(200);
+    const e = await hired.json();
+    const dispatcher = runtime.services.dispatcher as CoreDispatcher;
+    const turn = async () => {
+      const before = fake.inputs.length;
+      await dispatcher.tick();
+      await dispatcher.drain();
+      const input = fake.inputs.slice(before).find(i => i.prompt.includes('## Project employee'))!;
+      expect(input).toBeDefined();
+      const server = input.mcpServers['weave-ai']!;
+      const headers = { ...H, authorization: server.headers!.Authorization!, accept: 'application/json, text/event-stream' };
+      const rpc = async (method: string, params: unknown) => {
+        const res = await app.request(server.url!, { method: 'POST', headers,
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
+        expect(res.status).toBe(200);
+        return (await res.json()).result;
+      };
+      const names = (await rpc('tools/list', {})).tools.map((t: { name: string }) => t.name);
+      const rest = await app.request(base + '/agent/tools', { headers });
+      expect((await rest.json()).map((t: { name: string }) => t.name)).toEqual(names);
+      return { input, names, call: (name: string, args = {}) => rpc('tools/call', { name, arguments: args }) };
+    };
+    const onboard = await turn();
+    const instructions = readFileSync(join(runtime.services.workers.get(e.id).homePath, 'AGENTS.md'), 'utf8');
+    expect(instructions).toContain('Never file, claim');
+    expect(instructions).not.toContain('assign it to your own role');
+    expect(onboard.names).toContain('weave_employee_duties');
+    expect(onboard.input.prompt).toContain('Services discovery is unavailable');
+    expect(onboard.input.prompt).not.toContain('services_list');
+    const ordinaryHash = ctx.toolContractHash('session', 'ordinary');
+    expect(ordinaryHash).not.toBe(ctx.toolContractHash('session', e.id));
+    expect(ctx.toolContractHash('session', 'ordinary')).toBe(ordinaryHash);
+    const scheduled = () => {
+      runtime.services.wake.enqueue(e.id, { source: 'system', reason: 'Scheduled', payload: { employeeTask: 'Inspect exports' } });
+      return turn();
+    };
+    const run = await scheduled();
+    expect(run.input.prompt).toContain('Inspect exports');
+    expect((await run.call('weave_employee_duties')).structuredContent.data).toEqual([]);
+    expect((await run.call('weave_employee_assets', { name: 'reports/export.md', content: 'Ready' })).structuredContent.ok).toBe(true);
+    expect((await run.call('weave_employee_operations')).structuredContent.data.assets[0].name).toBe('reports/export.md');
+    expect(run.input.session.ref).not.toBeNull();
+    const proposal = 'weave_employee_propose_ticket';
+    const draft = { title: 'Repair', description: 'Repair export', assigneeRoleId: harness.roleId };
+    expect((await run.call(proposal, draft)).isError).toBe(true);
+    db.update('employees', e.id, { profileJson: { ...e.profile, tickets: 'observe', manageDuties: false } });
+    expect((await run.call(proposal, { title: 'Repair', description: 'Repair export' })).isError).toBe(true);
+    const observer = await scheduled();
+    expect(observer.input.session.ref).toBeNull();
+    expect(observer.names).not.toContain(proposal);
+    expect(observer.input.prompt).not.toContain(proposal);
+    expect(observer.input.prompt).toContain('Duties are read-only');
+    expect((await observer.call('weave_employee_duties', { spec: { instruction: 'Report', cadence: 'daily' } })).isError).toBe(true);
+    expect((await observer.call('weave_employee_duties')).structuredContent.data).toEqual([]);
+
+    const service = { name: 'services_list', description: 'Service discovery', inputSchema: { type: 'object' },
+      handler: async () => ['exports'] };
+    const other = makeHarness();
+    try {
+      other.ctx.plugins.tools.push({ ...service, scope: 'all' });
+      const isolated = await scheduled();
+      expect(isolated.names).not.toContain(service.name);
+      expect(isolated.input.prompt).not.toContain(service.name);
+      expect((await isolated.call(service.name)).structuredContent.error.code).toBe('not_found');
+    } finally { other.cleanup(); }
+    ctx.plugins.tools.push({ ...service, scope: 'worker' });
+    const restricted = await scheduled();
+    expect(restricted.names).not.toContain(service.name);
+    expect(restricted.input.prompt).not.toContain(service.name);
+    expect((await restricted.call(service.name)).isError).toBe(true);
+    expect(restricted.input.session.ref).not.toBeNull();
+    ctx.plugins.tools.pop();
+    ctx.plugins.tools.push({ ...service, scope: 'all' });
+    const enabled = await scheduled();
+    expect(enabled.input.session.ref).toBeNull();
+    expect(enabled.names).toContain(service.name);
+    expect(enabled.input.prompt).toContain(service.name);
+    expect((await enabled.call(service.name)).structuredContent.data).toEqual(['exports']);
+    db.update('employees', e.id, { profileJson: { ...e.profile, tickets: 'delegate' } });
+    const delegate = await scheduled();
+    expect(delegate.input.prompt).toContain('You may propose an engineering role');
+    expect((await delegate.call(proposal, draft)).structuredContent.data.status).toBe('awaiting_approval');
+
+    const colleague = await app.request(base + '/employees/new/settings', {
+      method: 'POST', headers: H, body: JSON.stringify({
+        projectId, profile: { name: 'Support', position: 'Support', instructions: 'Monitor reports' },
+      }),
+    });
+    expect(colleague.status).toBe(200);
+    queueAssignment(ctx, await colleague.json(), 'foreign', 'Check reports');
+    const foreign = db.get<{ id: string }>("SELECT id FROM employee_queue WHERE event_key='foreign'")!;
+    db.update('employee_queue', foreign.id, { status: 'dispatched' });
+    expect((await delegate.call('weave_employee_operations', {
+      result: { id: foreign.id, status: 'verified', evidence: 'unrelated' },
+    })).isError).toBe(true);
+    expect(db.get('SELECT status FROM employee_queue WHERE id=?', [foreign.id])).toEqual({ status: 'dispatched' });
+  });
+
+  it.each(['worker', 'session'] as const)('isolates employee tools from an ordinary %s', async agentKind => {
+    const { deps, harness } = boot();
+    const app = createApp(deps);
+    const token = await signRunToken(runTokenSecret(harness.db), {
+      workspaceId: harness.workspaceId, runId: 'control', agentId: 'ordinary', agentKind,
+      projectId: harness.projectId, ticketId: null, roleId: harness.roleId, planId: null,
+    });
+    const headers = { ...H, authorization: 'Bearer ' + token, accept: 'application/json, text/event-stream' };
+    const rpc = async (method: string, params: unknown) => {
+      const res = await app.request('http://127.0.0.1/mcp/runs/control', {
+        method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      });
+      return (await res.json()).result;
+    };
+    const names = (await rpc('tools/list', {})).tools.map((t: { name: string }) => t.name);
+    expect(names.filter((n: string) => n.startsWith('weave_employee_'))).toEqual([]);
+    expect(names).toContain('weave_ticket_create');
+    expect(names.includes('weave_session_take_ticket')).toBe(agentKind === 'session');
+    expect((await rpc('tools/call', { name: 'weave_employee_duties', arguments: {} })).structuredContent.error.code).toBe('forbidden');
   });
 
   it('preserves employee scope through signed MCP discovery, duty registration and ticket guards', async () => {

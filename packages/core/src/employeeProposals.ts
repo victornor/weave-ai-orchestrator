@@ -2,11 +2,11 @@ import { newId, nowIso } from '@weave-ai/db';
 import { OcError, type Employee, type EmployeeTicketProposal, type EmployeeTicketDraft } from '@weave-ai/shared';
 import type { Actor, CoreServices } from './api.js';
 import type { WorkspaceContext } from './context.js';
-import { activity, employee, watchTicket } from './employees.js';
+import { activity, employeeAccess, employee, watchTicket } from './employees.js';
 import { tx } from './tickets/tx.js';
 
 function validate(ctx: WorkspaceContext, e: Employee, d: EmployeeTicketDraft) {
-  if (e.state !== 'active' || e.profile.tickets === 'observe')
+  if (!employeeAccess(e).propose)
     throw new OcError('forbidden', 'Ticket proposals are disabled.');
   if (!d.assigneeRoleId) return 'Unassigned backlog';
   if (e.profile.tickets !== 'delegate')

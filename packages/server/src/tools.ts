@@ -4,7 +4,7 @@
  * nothing throws to the client.
  */
 import { employeeFilesInput, sendEmployeeFiles } from './employeeFiles.js';
-import { proposeTicket, employee, saveDuty, employeeActivity, operations, employeeAsset, watchTicket } from '@weave-ai/core';
+import { employeeAccess, visiblePluginTools, proposeTicket, employee, saveDuty, employeeActivity, operations, employeeAsset, watchTicket } from '@weave-ai/core';
 import { DutySpec } from '@weave-ai/shared';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -19,7 +19,7 @@ import {
   PLAN_DRAFT_KINDS, PLAN_DRAFT_TIERS, PLAN_DRAFT_SUMMARY_MAX, WEAVER_REVIEW_WAITING_ON_MAX, TERMINAL_TICKET_STATUSES,
   isAttachmentImageType, isAttachmentTextType, isWithMcpContent, mcpContentOf, withMcpContent, validateArtifactImageDataUris,
   isWorkerOptionConfigured,
-  type ToolResult, type Ticket, type Wakeup, type KnowledgeScope, type McpImageBlock, type AgentKind,
+  type Employee, type ToolResult, type Ticket, type Wakeup, type KnowledgeScope, type McpImageBlock, type AgentKind,
 } from '@weave-ai/shared';
 import {
   flattenWakes, INCIDENT_LIST_MAX, INCIDENT_RESOLUTION_MAX, ARTIFACT_KIT_CSS, ARTIFACT_KIT_COMPONENTS, artifactKitTokens, readArtifactPlaybooks,
@@ -1657,7 +1657,7 @@ export function toolNamesFor(kind: AgentKind, ws?: WorkspaceRuntime, firstTurn =
       : kind === 'session' ? [...COMMON_TOOLS, ...WORKER_ONLY_TOOLS, ...SESSION_ONLY_TOOLS]
         : [...COMMON_TOOLS, ...WORKER_ONLY_TOOLS];
   if (!ws) return core;
-  const pluginNames = ws.ctx.plugins.tools.filter((t) => t.scope === 'all' || t.scope === kind).map((t) => t.name);
+  const pluginNames = visiblePluginTools(ws.ctx, kind).map((t) => t.name);
   return [...core, ...pluginNames];
 }
 export function toolsFor(kind: AgentKind, firstTurn = false): ToolDef[] {
@@ -1670,23 +1670,42 @@ export function jsonSchemaFor(def: ToolDef): Record<string, unknown> {
 export interface ToolListEntry { name: string; description: string; inputSchema: Record<string, unknown> }
 /** The full tool list an MCP `tools/list` (or the CLI's `GET /tools`) should show: core tools plus this workspace's own plugin tools, scope-filtered (VS-334). */
 const implementationTools = new Set(['weave_ticket_create','weave_session_take_ticket','weave_ticket_transition','weave_ticket_checkout','weave_ticket_release','weave_ticket_work_product','weave_ticket_merge_done','weave_ticket_open_pull_request','weave_worktree_status']);
-function employeeBlocked(name:string, kind:AgentKind, ws:WorkspaceRuntime, agentId?:string){
-  return kind==='session' && agentId && implementationTools.has(name) && ws.ctx.db.get('SELECT id FROM employees WHERE id=?',[agentId]);
+function sessionEmployee(kind: AgentKind, ws: WorkspaceRuntime, agentId?: string, projectId?: string | null) {
+  if (kind !== 'session' || !agentId) return;
+  const e = ws.ctx.db.get<Employee>('SELECT * FROM employees WHERE id=?', [agentId]);
+  if (e && projectId !== undefined && projectId !== e.projectId) {
+    throw new OcError('forbidden', 'Employee belongs to another project.');
+  }
+  return e;
 }
-export function toolListFor(kind: AgentKind, ws: WorkspaceRuntime, firstTurn = false, agentId?:string): ToolListEntry[] {
-  const core = toolsFor(kind, firstTurn).filter(d=>!employeeBlocked(d.name,kind,ws,agentId)).map((d) => ({ name: d.name, description: d.description, inputSchema: jsonSchemaFor(d) }));
-  // VS-462: a first-turn run never sees a workspace plugin tool — its surface is the fixed list.
+
+const employeeTools = new Set<string>(SESSION_ONLY_TOOLS.filter(name => name.startsWith('weave_employee_')));
+
+function permitsCoreTool(name: string, e?: Employee) {
+  if (!e) return !employeeTools.has(name);
+  if (name === 'weave_employee_propose_ticket') return employeeAccess(e).propose;
+  return !implementationTools.has(name);
+}
+
+export function toolListFor(kind: AgentKind, ws: WorkspaceRuntime, firstTurn = false, agentId?: string, projectId?: string | null): ToolListEntry[] {
+  const e = sessionEmployee(kind, ws, agentId, projectId);
+  const core = toolsFor(kind, firstTurn).filter(d => permitsCoreTool(d.name, e)).map(d => ({
+    name: d.name,
+    description: e && d.name === 'weave_employee_duties' && !employeeAccess(e).manageDuties
+      ? 'List your saved duties. Schedule changes are disabled.' : d.description,
+    inputSchema: jsonSchemaFor(d),
+  }));
   if (firstTurn) return core;
-  const plugin = ws.ctx.plugins.tools
-    .filter((t) => t.scope === 'all' || t.scope === kind)
-    .map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema }));
+  const plugin = visiblePluginTools(ws.ctx, kind)
+    .map(t => ({ name: t.name, description: t.description, inputSchema: t.inputSchema }));
   return [...core, ...plugin];
 }
 
 /** Dispatch one tool call. Never throws: every failure comes back as `{ ok: false, error }`. */
 export async function runTool(name: string, ctx: ToolCtx, rawInput: unknown): Promise<ToolResult<unknown>> {
   try {
-    if(employeeBlocked(name,ctx.claims.agentKind,ctx.ws,ctx.claims.agentId)) throw new OcError('forbidden',name==='weave_ticket_create'?'Use weave_employee_propose_ticket to request human approval.':'Employees monitor deployments. Engineering roles implement tickets.');
+    const e = sessionEmployee(ctx.claims.agentKind, ctx.ws, ctx.claims.agentId, ctx.claims.projectId);
+    if (!permitsCoreTool(name, e)) throw new OcError('forbidden', `tool ${name} is unavailable to this agent`);
     const def = BY_NAME.get(name);
     if (def) {
       if (!toolNamesFor(ctx.claims.agentKind, undefined, ctx.claims.firstTurn).includes(name)) {

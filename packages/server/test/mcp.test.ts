@@ -323,6 +323,34 @@ describe('MCP endpoint', () => {
     await client.close();
   });
 
+  it('relays linked prose by ID and distinguishes pending cards through the real service', async () => {
+    const { client, h } = await connect({ ...WORKER, agentKind: 'weaver', ticketId: null, agentId: 'ag_conductor' });
+    const actor = { kind: 'agent' as const, id: 'ag_conductor' };
+    const db = h.runtime.ctx.db;
+    const service = h.runtime.services.decisions = createDecisionsService(h.runtime.ctx, () => h.runtime.services);
+    db.insert('channels', { id: 'channel', workspaceId: 'ws1', kind: 'web', configJson: {}, status: 'active' });
+    db.insert('channel_threads', { id: 'thread', channelId: 'channel', agentId: actor.id, createdAt: new Date().toISOString() });
+    for (const kind of ASKABLE_DECISION_KINDS) {
+      for (const allowFreeText of [true, false]) {
+        const d = service.create(actor, { kind, owner: 'human', title: 'Choose', allowFreeText, options: [{ key: 'a', label: 'A' }] });
+        const body = `[decision:${d.id}] Neither works.`;
+        const relayMessageId = 'msg-' + d.id;
+        db.insert('thread_messages', { id: relayMessageId, threadId: 'thread', direction: 'inbound',
+          authorKind: 'human', authorId: 'person', body, createdAt: new Date().toISOString() });
+        const relay = async (extra = {}) => {
+          const res = await client.callTool({ name: 'weave_decision_answer', arguments: { id: d.id, relayMessageId, ...extra } });
+          return JSON.parse((res.content as Array<{ text: string }>)[0]!.text);
+        };
+        expect((await relay({ inputs: { choice: 'a' } })).error.code).toBe('validation');
+        expect((await relay({ key: 'a' })).error.code).toBe('validation');
+        expect((await relay()).data).toMatchObject(allowFreeText
+          ? { status: 'answered', relayOutcome: 'answered', answerText: body, relayedFromMessageId: relayMessageId }
+          : { status: 'open', relayOutcome: 'pending', answerKey: null, responses: [{ body, messageId: relayMessageId }] });
+      }
+    }
+    await client.close();
+  });
+
   it('requires the message on a human-owned card and refuses a relay on the weaver\'s own (VS-310)', async () => {
     const { client, h } = await connect({ ...WORKER, agentKind: 'weaver', ticketId: null, agentId: 'ag_conductor' });
     const weaver = { kind: 'agent', id: 'ag_conductor' } as never;

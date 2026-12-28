@@ -3,8 +3,19 @@ import type { McpClient, McpTool } from './client.js';
 import { foldMcpContent, type McpToolResult } from './result.js';
 
 export type { McpTool };
-export interface McpHttpOptions { url: string; headers?: Record<string, string>; fetch?: typeof fetch; listTimeoutMs?: number; callTimeoutMs?: number; clientName?: string }
+export interface McpHttpOptions { runServer?: boolean; url: string; headers?: Record<string, string>; fetch?: typeof fetch; listTimeoutMs?: number; callTimeoutMs?: number; clientName?: string }
 const PROTOCOL_VERSION = '2025-03-26';
+
+// Only these run-server handlers are audited SELECTs. Never infer safety from
+// naming, readOnly hints, or another server advertising the same tool.
+const safeReads = new Set(['weave_ticket_comments', 'weave_ticket_document_get']);
+class ConnectionLost extends Error {}
+function transportFailure(error: unknown, message: string): Error {
+  const cause = error instanceof Error ? error.cause : undefined;
+  const code = cause && typeof cause === 'object' && 'code' in cause ? cause.code : undefined;
+  return code === 'ECONNRESET' || code === 'EPIPE' || code === 'UND_ERR_SOCKET'
+    ? new ConnectionLost(message) : new Error(message);
+}
 
 interface Rpc { jsonrpc: '2.0'; id?: number; result?: Record<string, unknown>; error?: { code: number; message: string }; method?: string }
 
@@ -35,21 +46,28 @@ export class McpHttpClient implements McpClient {
   }
 
   async callTool(name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<McpToolResult> {
-    const id = this.nextId;
-    try {
-      const r = await this.request('tools/call', { name, arguments: args }, signal, this.o.callTimeoutMs ?? 60_000);
-      return foldMcpContent(r['content'], r['isError'] === true);
-    } catch (e) {
-      if (signal.aborted) void this.post({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: id, reason: 'cancelled' } } as Rpc, new AbortController().signal, false).catch(() => undefined);
-      throw e;
+    const timeout = this.o.callTimeoutMs ?? 60_000;
+    const deadline = performance.now() + timeout;
+    const budget = AbortSignal.any([signal, AbortSignal.timeout(timeout)]);
+    const retry = this.o.runServer && safeReads.has(name);
+    for (let attempt = 0; ; attempt++) {
+      budget.throwIfAborted();
+      const id = this.nextId;
+      try {
+        const r = await this.request('tools/call', { name, arguments: args }, budget);
+        return foldMcpContent(r['content'], r['isError'] === true);
+      } catch (e) {
+        if (signal.aborted) void this.post({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: id, reason: 'cancelled' } } as Rpc, AbortSignal.timeout(5000), false).catch(() => undefined);
+        if (!retry || attempt !== 0 || !(e instanceof ConnectionLost) || budget.aborted || performance.now() >= deadline) throw e;
+      }
     }
   }
 
   async close(): Promise<void> { /* the turn's abort signal already ends an in-flight HTTP request */ }
 
-  private async request(method: string, params: Record<string, unknown>, signal: AbortSignal, timeoutMs: number): Promise<Record<string, unknown>> {
+  private async request(method: string, params: Record<string, unknown>, signal: AbortSignal, timeoutMs?: number): Promise<Record<string, unknown>> {
     const id = this.nextId++;
-    const sig = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+    const sig = timeoutMs === undefined ? signal : AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
     const res = await this.post({ jsonrpc: '2.0', id, method, params } as Rpc & { params: unknown }, sig, true);
     if (!res) throw new Error(`MCP ${method}: no response`);
     const rpc = await this.readRpc(res, id, sig);
@@ -60,17 +78,37 @@ export class McpHttpClient implements McpClient {
   private async post(body: unknown, signal: AbortSignal, expectReply: boolean): Promise<Response | null> {
     const headers: Record<string, string> = { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...this.o.headers };
     if (this.sessionId) headers['mcp-session-id'] = this.sessionId;
-    const res = await this.f(this.o.url, { method: 'POST', headers, body: JSON.stringify(body), signal });
+    const payload = JSON.stringify(body);
+    const res = await this.f(this.o.url, { method: 'POST', headers, body: payload, signal }).catch((error: unknown) => {
+      signal.throwIfAborted();
+      throw transportFailure(error, 'MCP transport failed before response headers. Check for effects before retrying.');
+    });
     const sid = res.headers.get('mcp-session-id');
     if (sid) this.sessionId = sid;
-    if (!res.ok) throw new Error(`MCP HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
+    if (!res.ok) {
+      void res.body?.cancel().catch(() => undefined);
+      throw new Error(`MCP HTTP ${res.status}. Check for effects before retrying.`);
+    }
     if (!expectReply) { await res.arrayBuffer().catch(() => undefined); return null; }
     return res;
   }
 
   private async readRpc(res: Response, id: number, signal: AbortSignal): Promise<Rpc> {
     const type = res.headers.get('content-type') ?? '';
-    if (!type.includes('text/event-stream')) return (await res.json()) as Rpc;
+    if (!type.includes('text/event-stream')) {
+      const text = await res.text().catch((error: unknown) => {
+        signal.throwIfAborted();
+        throw transportFailure(error, 'MCP response interrupted. Check for effects before retrying.');
+      });
+      if (!text.trim()) throw new Error('MCP empty response. Check for effects before retrying.');
+      let rpc: Rpc;
+      try { rpc = JSON.parse(text) as Rpc; }
+      catch { throw new Error('MCP invalid JSON. Check for effects before retrying.'); }
+      if (!rpc || rpc.jsonrpc !== '2.0' || rpc.id !== id || (!rpc.error && !rpc.result)) {
+        throw new Error('MCP invalid reply. Check for effects before retrying.');
+      }
+      return rpc;
+    }
     const parser = new SseParser();
     const reader = res.body!.getReader();
     const pick = (events: Array<{ data: string }>): Rpc | null => {

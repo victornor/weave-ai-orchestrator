@@ -799,11 +799,18 @@ If delivery remains unclear, flag the uncertainty for review and avoid replay.
 Compare the client timestamp and sanitized HTTP or JSON-RPC code with daemon
 log records for the same `runId` and time window under `domain=http`,
 `component=mcp`. Use `tool`, `stage`, `elapsedMs` and HTTP `status` when present.
-Concurrent calls can overlap. Keep arguments, tokens, bodies and raw errors
+Concurrent calls can overlap. Group events by server-generated `requestId`.
+At ingress, compare process uptime (`daemonAgeMs`) and age since run ID
+creation (`runAgeMs`, omitted for non-ULIDs) with request `elapsedMs`.
+Neither measures client lifetime. `seenMcpSocket` identifies a socket already
+observed by the MCP route, including overlapping requests. Keep arguments, tokens, bodies and raw errors
 out of incident reports.
 
 | Outcome | Interpretation |
 | --- | --- |
+| `ingress` (debug) | An authorized request reached the Node MCP route. |
+| `finished` (debug) | Node finished writing the response. Client receipt remains unknown. |
+| `premature_close` | Connection closed before HTTP finish. Reconcile possible effects even if status is 200. |
 | `handled_error` (debug) | A handler or validation error was encoded as a Weave result. Check the structured error code. |
 | `encoding_error` | Dispatch returned but preparing the result failed. A non-retryable fallback warns that effects are possible. |
 | `http_rejected` | The SDK returned a non-success HTTP status. At stage `request` no tool dispatch was observed. |
@@ -813,8 +820,47 @@ out of incident reports.
 
 Stage `result` means a tool response was built. Stage `batch` groups multiple
 calls. Neither a prepared response nor a log gap proves client receipt.
-Authentication failures before route entry and connection loss after handoff
-can be outside this trace.
+Authentication failures before route entry and failures outside the daemon
+can be absent from this trace. After a lost reply check authoritative state
+for the original checkout, PR, decision, wake or knowledge revision. Never
+infer rollback from missing logs. If a write may still complete or cannot be
+verified, report the unknown outcome without resubmitting.
+
+The built-in Weave HTTP client retries a single `weave_ticket_comments` or
+`weave_ticket_document_get` call to its reserved run server once on a socket
+loss (reset, broken pipe or Undici socket error). Both attempts share the
+original timeout and caller cancellation signal. HTTP errors, malformed replies,
+inbox, knowledge reads, batches, writes and other servers are excluded.
+Do not layer manual retries on top. External clients including Codex use their
+own transport. This policy cannot prevent or retry a Codex transport failure.
+
+#### Capture and verify an intermittent MCP interruption
+
+1. For a naturally occurring failure, record UTC client start and end if
+   available, runtime and build, opaque run ID, core tool name, transport
+   class, and whether the client reused a connection. Record displayed tool
+   duration separately from wall time. Leave missing observations unknown.
+   Never attach a raw transcript or infer call start from a displayed duration.
+2. Within an authorized debug capture window, pair ingress and terminal
+   records by request ID. Keep only the allowlisted fields above and stage
+   timings. `dispatchOffsetMs` measures route entry to handler invocation,
+   `handlerMs` measures the handler through its return, and `elapsedMs`
+   includes subsequent preparation and HTTP work at the terminal event.
+   Batch requests omit per-handler attribution. `firstTurnMs` is one
+   scheduling sample from ingress to the next immediate callback when it
+   runs before completion. It cannot detect a stall before ingress.
+3. Compare overlapping runs with unrelated start times and a healthy control.
+   Look for a common wall-clock interruption across connections, a common
+   client age across staggered starts or a common per-call deadline. A gap
+   before ingress can also mean missing debug records. A finished response
+   can still be lost downstream. Check authoritative effects separately.
+4. Verify the capture on isolated loopback fixtures in
+   `packages/server/test/mcp-wire.test.ts`. Set `MCP_WALL_CLOCK=1` for the
+   46-second baseline. Confirm distinct IDs, one terminal event per request,
+   no payloads, and exactly one SQLite effect per interrupted checkout.
+   Compare a failing and healthy trace before selecting a preventive fix.
+   The built-in HTTP client classifies broken replies locally. External
+   clients such as Codex own their transport and may report less detail.
 
 ### Workers stall or pile up
 

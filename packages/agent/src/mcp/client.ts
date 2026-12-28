@@ -2,6 +2,9 @@ import { McpHttpClient } from './http.js';
 import { McpStdioClient } from './stdio.js';
 import type { McpImagePart, McpToolResult } from './result.js';
 
+// The agent child runs from source before workspace packages are built.
+const MCP_SERVER_NAME: typeof import('@weave-ai/shared').MCP_SERVER_NAME = 'weave-ai';
+
 export type { McpImagePart, McpToolResult };
 
 export interface McpTool { name: string; description: string; inputSchema: Record<string, unknown>; readOnly: boolean }
@@ -55,6 +58,7 @@ export function createMcpClient(name: string, cfg: McpClientConfig, deps: McpCli
   if (!cfg.url) throw new Error(`MCP server ${name} is HTTP but names no url`);
   return new McpHttpClient({
     url: cfg.url,
+    runServer: name === MCP_SERVER_NAME,
     ...(cfg.headers ? { headers: cfg.headers } : {}),
     ...(cfg.listTimeoutMs !== undefined ? { listTimeoutMs: cfg.listTimeoutMs } : {}),
     ...(cfg.callTimeoutMs !== undefined ? { callTimeoutMs: cfg.callTimeoutMs } : {}),

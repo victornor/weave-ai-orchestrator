@@ -2,6 +2,9 @@
  * Streamable HTTP MCP server at `/mcp/runs/:runId`, scoped by the run token's claims.
  * One short-lived server+transport per request (stateless JSON mode) so nothing leaks between runs.
  */
+import { randomUUID } from 'node:crypto';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { decodeTime, isValid } from 'ulid';
 import { Hono } from 'hono';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
@@ -40,25 +43,66 @@ export function capListResult(result: ToolResult<unknown>, cap: number): ToolRes
 
 const coreNames = new Set(TOOLS.map(t => t.name));
 
-function requestTrace(runId: string) {
+// Only Node supplies bindings. In-process app.request has no HTTP completion signal.
+type Wire = { incoming?: IncomingMessage; outgoing?: ServerResponse };
+const observedSockets = new WeakSet<IncomingMessage['socket']>();
+
+function requestTrace(runId: string, wire?: Wire, version?: string) {
+  const requestId = randomUUID();
+  const socket = wire?.incoming?.socket;
+  const seenMcpSocket = socket && observedSockets.has(socket);
+  if (socket) observedSockets.add(socket);
+  const runAgeMs = isValid(runId) && /^[0-7]/.test(runId) ? Date.now() - decodeTime(runId) : undefined;
+  const daemonAgeMs = Math.round(process.uptime() * 1000);
   const started = performance.now();
   let stage = 'request';
   let tool: string | undefined;
   let calls = 0;
+  let dispatchAt: number | undefined;
+  let handlerMs: number | undefined;
+  let firstTurnMs: number | undefined;
   function record(outcome: string, status?: number) {
-    const fields = { runId, stage, tool, outcome, status, elapsedMs: Math.round(performance.now() - started) };
-    if (outcome === 'prepared' || outcome === 'handled_error') log.debug(fields, 'MCP request');
+    const fields = {
+      requestId, runId, version, runAgeMs, daemonAgeMs, seenMcpSocket, stage, tool, outcome, status,
+      elapsedMs: Math.round(performance.now() - started), firstTurnMs, handlerMs,
+      dispatchOffsetMs: dispatchAt === undefined ? undefined : Math.round(dispatchAt - started),
+    };
+    if (outcome === 'ingress' || outcome === 'finished' || outcome === 'prepared' || outcome === 'handled_error') log.debug(fields, 'MCP request');
     else log.warn(fields, 'MCP request');
+  }
+  const res = wire?.outgoing;
+  if (res) {
+    record('ingress');
+    // A single scheduling sample, only available for requests spanning the next turn.
+    const sample = setImmediate(() => { firstTurnMs = Math.round(performance.now() - started); });
+    sample.unref();
+    const terminal = () => {
+      clearImmediate(sample);
+      res.off('finish', terminal);
+      res.off('close', terminal);
+      record(res.writableFinished ? 'finished' : 'premature_close', res.headersSent ? res.statusCode : undefined);
+    };
+    if (res.destroyed || res.writableFinished) terminal();
+    else {
+      res.once('finish', terminal);
+      res.once('close', terminal);
+    }
   }
   return {
     record,
     dispatch(name: string) {
       // A batch can have several concurrent handlers. Avoid attributing its abort to one tool.
       calls++;
+      dispatchAt = calls === 1 ? performance.now() : undefined;
+      handlerMs = undefined;
       tool = calls > 1 ? 'batch' : coreNames.has(name) ? name : 'unknown';
       stage = calls > 1 ? 'batch' : 'dispatch';
     },
-    encoding() { if (calls === 1) stage = 'encoding'; },
+    encoding() {
+      if (dispatchAt === undefined) return;
+      handlerMs = Math.round(performance.now() - dispatchAt);
+      stage = 'encoding';
+    },
     prepared() { if (calls === 1) stage = 'result'; },
   };
 }
@@ -114,7 +158,7 @@ export function mcpRoutes(deps: AppDeps): Hono<AppEnv> {
     if (!ws) throw new OcError('not_found', `workspace ${claims.workspaceId} is not loaded`);
 
     const toolCtx: ToolCtx = { ws, claims, actor: c.get('actor'), incidents: deps.incidents, workspaces: deps.workspaces };
-    const trace = requestTrace(claims.runId);
+    const trace = requestTrace(claims.runId, c.env as Wire, deps.version);
     const server = createMcpServer(toolCtx, deps.version, trace);
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     const { signal } = c.req.raw;

@@ -2143,6 +2143,94 @@ describe('tickets', () => {
       }
       expect(() => tickets.create(actor, { kind: 'scout', title: 'Item 4', projectId: h.projectId })).toThrow(/at most 3/);
     });
+
+    const rejection = (fn: () => unknown): OcError => {
+      let err: OcError | undefined;
+      try { fn(); } catch (e) { err = e as OcError; }
+      expect(err).toBeInstanceOf(OcError);
+      expect(err!.code).toBe('validation');
+      return err!;
+    };
+
+    it.each([1, 4, 5, 8])('file_work cap %i allows exactly that many and reports limit/filed/remaining', (cap) => {
+      const runId = `run-cap-${cap}`;
+      seedRun(runId, [{
+        id: `wk-cap-${cap}`, source: 'routine',
+        payload: { routineId: `r-cap-${cap}`, action: 'file_work', maxTicketsPerFire: cap },
+      }]);
+      const actor: Actor = { kind: 'agent', id: h.conductorId, runId };
+      for (let i = 1; i <= cap; i++) {
+        tickets.create(actor, { kind: 'scout', title: `Cap ${cap} item ${i}`, projectId: h.projectId });
+      }
+      const err = rejection(() => tickets.create(actor, { kind: 'scout', title: `Cap ${cap} overflow`, projectId: h.projectId }));
+      expect(err.message).toContain(`at most ${cap} ticket(s) per fire`);
+      expect(err.message).toContain(`${cap} filed this fire, 0 remaining`);
+      expect(err.details).toMatchObject({ limit: cap, filed: cap, remaining: 0 });
+      expect(tickets.list({ search: `Cap ${cap}` }).total).toBe(cap);
+    });
+
+    it('omitted maxTicketsPerFire defaults to a cap of 3', () => {
+      seedRun('run-default-cap', [{
+        id: 'wk-default-cap', source: 'routine',
+        payload: { routineId: 'r-default-cap', action: 'file_work' },
+      }]);
+      const actor: Actor = { kind: 'agent', id: h.conductorId, runId: 'run-default-cap' };
+      for (let i = 1; i <= 3; i++) {
+        tickets.create(actor, { kind: 'scout', title: `Default item ${i}`, projectId: h.projectId });
+      }
+      const err = rejection(() => tickets.create(actor, { kind: 'scout', title: 'Default overflow', projectId: h.projectId }));
+      expect(err.message).toContain('at most 3 ticket(s) per fire');
+      expect(err.message).toContain('3 filed this fire, 0 remaining');
+      expect(err.details).toMatchObject({ limit: 3, filed: 3, remaining: 0 });
+    });
+
+    it('open tickets from earlier fires do not consume the new fire cap (fifth of eight is allowed)', () => {
+      seedRun('run-prior-fire', [{
+        id: 'wk-prior-fire', source: 'routine',
+        payload: { routineId: 'r-incident', action: 'file_work', maxTicketsPerFire: 8 },
+      }]);
+      const priorActor: Actor = { kind: 'agent', id: h.conductorId, runId: 'run-prior-fire' };
+      for (let i = 1; i <= 4; i++) {
+        tickets.create(priorActor, { kind: 'scout', title: `Prior fire item ${i}`, projectId: h.projectId });
+      }
+
+      seedRun('run-new-fire', [{
+        id: 'wk-new-fire', source: 'routine',
+        payload: { routineId: 'r-incident', action: 'file_work', maxTicketsPerFire: 8 },
+      }]);
+      const actor: Actor = { kind: 'agent', id: h.conductorId, runId: 'run-new-fire' };
+      for (let i = 1; i <= 8; i++) {
+        tickets.create(actor, { kind: 'scout', title: `New fire item ${i}`, projectId: h.projectId });
+      }
+      expect(tickets.list({ search: 'New fire item' }).total).toBe(8);
+      const err = rejection(() => tickets.create(actor, { kind: 'scout', title: 'New fire overflow', projectId: h.projectId }));
+      expect(err.message).toContain('at most 8 ticket(s) per fire');
+      expect(err.message).toContain('8 filed this fire, 0 remaining');
+      expect(err.details).toMatchObject({ limit: 8, filed: 8, remaining: 0 });
+    });
+
+    it('a caller-supplied originKind or originFingerprint cannot evade the cap', () => {
+      seedRun('run-custom-origin', [{
+        id: 'wk-custom-origin', source: 'routine',
+        payload: { routineId: 'r-custom-origin', action: 'file_work', maxTicketsPerFire: 2 },
+      }]);
+      const actor: Actor = { kind: 'agent', id: h.conductorId, runId: 'run-custom-origin' };
+      const first = tickets.create(actor, {
+        kind: 'scout', title: 'Custom origin one', projectId: h.projectId,
+        originKind: 'other', originFingerprint: 'custom:one',
+      });
+      const second = tickets.create(actor, {
+        kind: 'task', title: 'Custom origin two', projectId: h.projectId,
+        originFingerprint: 'routine:r-other:wrong-routine',
+      });
+      for (const t of [first, second]) {
+        expect(t.originKind).toBe('routine');
+        expect(t.originFingerprint).toMatch(/^routine:r-custom-origin:/);
+      }
+      const err = rejection(() => tickets.create(actor, { kind: 'scout', title: 'Custom origin overflow', projectId: h.projectId }));
+      expect(err.message).toContain('at most 2 ticket(s) per fire');
+      expect(err.details).toMatchObject({ limit: 2, filed: 2, remaining: 0 });
+    });
   });
 
   describe('openPullRequest (VS-393)', () => {

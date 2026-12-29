@@ -9,4 +9,4 @@
 - [x] 2.1 Add tests for configured caps 1, 4, 5 and 8, verifying cap success then rejection with accurate filed/limit/remaining reporting.
 - [x] 2.2 Add tests for omitted `maxTicketsPerFire` (default 3) and for open tickets from an earlier fire not consuming the new fire's cap (the fifth-of-eight regression).
 - [x] 2.3 Add a test that a caller-supplied `originKind`/`originFingerprint` is normalized and still counted.
-- [ ] 2.4 Run `pnpm test` and confirm the core/server and UI suite blocks pass.
+- [x] 2.4 Run `pnpm test` and confirm the core/server and UI suite blocks pass.

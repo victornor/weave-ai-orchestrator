@@ -131,7 +131,9 @@ export async function runServeTurn(
           if (sink.onPartial) for (const p of step.partials) sink.onPartial(p);
           if (step.permission) {
             const allow = input.permission.mode === 'auto' || input.permission.mode === 'bypass';
-            void fetch(`${root}/session/${encodeURIComponent(sid)}/permissions/${encodeURIComponent(step.permission.id)}${dir}`, { method: 'POST', headers: json, body: JSON.stringify({ response: allow ? 'once' : 'reject' }) }).catch(() => undefined);
+            // VS-1134 CI flake: await the reply so a stream that ends immediately after the ask
+            // cannot stop the server before its permission response is recorded.
+            await fetch(`${root}/session/${encodeURIComponent(sid)}/permissions/${encodeURIComponent(step.permission.id)}${dir}`, { method: 'POST', headers: json, body: JSON.stringify({ response: allow ? 'once' : 'reject' }) }).catch(() => undefined);
           }
           if (step.idle) { idle = true; break; }
         }

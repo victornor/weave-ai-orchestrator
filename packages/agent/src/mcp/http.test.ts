@@ -75,6 +75,7 @@ describe('bounded run-server read recovery', () => {
   const signal = new AbortController().signal;
   const url = 'http://127.0.0.1/mcp';
   const reset = () => new TypeError('private-sentinel', { cause: { code: 'UND_ERR_SOCKET' } });
+  const envelope = (data: unknown) => JSON.stringify({ ok: true, data });
 
   it('recovers a dropped read with a fresh request ID on the original budget', async () => {
     const ids: unknown[] = [];
@@ -83,7 +84,7 @@ describe('bounded run-server read recovery', () => {
       const msg = await body(req);
       ids.push(msg.id);
       if (ids.length === 1) return res.destroy();
-      res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: 'revision 2' }] } }));
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: envelope({ revision: 2 }) }] } }));
     });
     await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve));
     const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`;
@@ -91,7 +92,7 @@ describe('bounded run-server read recovery', () => {
       fetch: (input, init) => { budgets.push(init?.signal); return fetch(input, init); },
     });
     expect(await client.callTool('weave_ticket_document_get', { id: 'tk' }, signal))
-      .toEqual({ text: 'revision 2', isError: false });
+      .toEqual({ text: envelope({ revision: 2 }), isError: false });
     expect(ids).toEqual([1, 2]);
     expect(budgets[0]).toBeInstanceOf(AbortSignal);
     expect(budgets[1]).toBe(budgets[0]);
@@ -99,6 +100,17 @@ describe('bounded run-server read recovery', () => {
 
   it.each([
     ['weave-ai', 'weave_ticket_comments', 2],
+    ['weave-ai', 'weave_briefing', 2],
+    ['weave-ai', 'weave_run_inspect', 2],
+    ['weave-ai', 'weave_run_list', 2],
+    ['weave-ai', 'weave_ticket_get', 2],
+    ['weave-ai', 'weave_ticket_list', 2],
+    ['weave-ai', 'weave_worker_list', 2],
+    ['weave-ai', 'weave_worker_get', 2],
+    ['weave-ai', 'weave_decision_get', 2],
+    ['weave-ai', 'weave_thread_message_get', 2],
+    ['weave-ai', 'weave_worktree_status', 2],
+    ['weave-ai', 'weave_project_list', 2],
     ['other', 'weave_ticket_comments', 1],
     ['weave-ai', 'weave_inbox', 1],
     ['weave-ai', 'weave_knowledge_get', 1],
@@ -110,13 +122,22 @@ describe('bounded run-server read recovery', () => {
     const client = createMcpClient(serverName, { url, readOnly: true }, {
       fetch: async () => { count++; throw reset(); },
     });
-    await expect(client.callTool(name, {}, signal)).rejects.toMatchObject({
-      message: 'MCP transport failed before response headers. Check for effects before retrying.',
-    });
+    if (serverName === 'weave-ai') {
+      const out = await client.callTool(name, {}, signal);
+      expect(out.isError).toBe(true);
+      const parsed = JSON.parse(out.text) as { ok: boolean; error: { code: string; retryable: boolean } };
+      expect(parsed.ok).toBe(false);
+      expect(parsed.error.code).toBe(attempts === 2 ? 'unavailable' : parsed.error.code);
+      expect(parsed.error.retryable).toBe(attempts === 2);
+    } else {
+      await expect(client.callTool(name, {}, signal)).rejects.toMatchObject({
+        message: 'MCP transport failed before response headers. Check for effects before retrying.',
+      });
+    }
     expect(count).toBe(attempts);
   });
 
-  it('does not renew an exhausted deadline', async () => {
+  it('does not renew an exhausted deadline and returns a structured timeout failure', async () => {
     let count = 0;
     const client = createMcpClient('weave-ai', { url, callTimeoutMs: 20 }, {
       fetch: async (_, init) => {
@@ -126,18 +147,52 @@ describe('bounded run-server read recovery', () => {
         throw reset();
       },
     });
-    await expect(client.callTool('weave_ticket_comments', {}, signal)).rejects.toMatchObject({ name: 'TimeoutError' });
+    const out = await client.callTool('weave_ticket_comments', {}, signal);
+    expect(out.isError).toBe(true);
+    expect(JSON.parse(out.text)).toMatchObject({ ok: false, error: { code: 'unavailable', retryable: true } });
     expect(count).toBe(1);
   });
 
-  it('preserves conflicts and structured failures without a retry', async () => {
+  it('returns a non-retryable structured failure for a mutation transport loss', async () => {
+    let count = 0;
+    const client = createMcpClient('weave-ai', { url }, {
+      fetch: async () => { count++; throw reset(); },
+    });
+    const out = await client.callTool('weave_human_send', {}, signal);
+    expect(out.isError).toBe(true);
+    expect(JSON.parse(out.text)).toMatchObject({ ok: false, error: { code: 'unavailable', retryable: false } });
+    expect(JSON.parse(out.text).error.message).toContain('Check for effects before retrying.');
+    expect(count).toBe(1);
+  });
+
+  it('normalizes a non-envelope run-server result without passing raw text through', async () => {
+    let count = 0;
+    const client = createMcpClient('weave-ai', { url }, {
+      fetch: async () => {
+        count++;
+        return Response.json({ jsonrpc: '2.0', id: count, result: { isError: false, content: [{ type: 'text', text: 'private-sentinel' }] } });
+      },
+    });
+    const out = await client.callTool('weave_briefing', {}, signal);
+    expect(out.isError).toBe(true);
+    expect(out.text).not.toContain('private-sentinel');
+    expect(JSON.parse(out.text)).toMatchObject({ ok: false, error: { code: 'internal', retryable: false } });
+    expect(count).toBe(1);
+  });
+
+  it('preserves an HTTP rejection as a non-retryable structured failure without a retry', async () => {
     let count = 0;
     const client = createMcpClient('weave-ai', { url }, {
       fetch: async () => ++count === 1 ? new Response('private-sentinel', { status: 409 })
-        : Response.json({ jsonrpc: '2.0', id: 2, result: { isError: true, content: [{ type: 'text', text: 'denied' }] } }),
+        : Response.json({ jsonrpc: '2.0', id: 2, result: { isError: true, content: [{ type: 'text', text: JSON.stringify({ ok: false, error: { code: 'conflict', message: 'denied', retryable: false } }) }] } }),
     });
-    await expect(client.callTool('weave_ticket_comments', {}, signal)).rejects.toThrow('MCP HTTP 409');
-    expect(await client.callTool('weave_ticket_comments', {}, signal)).toEqual({ isError: true, text: 'denied' });
+    const failed = await client.callTool('weave_ticket_comments', {}, signal);
+    expect(failed.isError).toBe(true);
+    expect(JSON.parse(failed.text)).toMatchObject({ ok: false, error: { code: 'internal', retryable: false } });
+    expect(await client.callTool('weave_ticket_comments', {}, signal)).toEqual({
+      isError: true,
+      text: JSON.stringify({ ok: false, error: { code: 'conflict', message: 'denied', retryable: false } }),
+    });
     expect(count).toBe(2);
   });
 });

@@ -1,15 +1,14 @@
 import { SseParser } from '../sse.js';
 import type { McpClient, McpTool } from './client.js';
-import { foldMcpContent, type McpToolResult } from './result.js';
+import { foldMcpContent, isWeaveSafeRead, normalizeWeaveResult, weaveFailureFromError, type McpToolResult } from './result.js';
 
 export type { McpTool };
 export interface McpHttpOptions { runServer?: boolean; url: string; headers?: Record<string, string>; fetch?: typeof fetch; listTimeoutMs?: number; callTimeoutMs?: number; clientName?: string }
 const PROTOCOL_VERSION = '2025-03-26';
 
-// Only these run-server handlers are audited SELECTs. Never infer safety from
-// naming, readOnly hints, or another server advertising the same tool.
-const safeReads = new Set(['weave_ticket_comments', 'weave_ticket_document_get']);
-class ConnectionLost extends Error {}
+class ConnectionLost extends Error {
+  override readonly name = 'ConnectionLost';
+}
 function transportFailure(error: unknown, message: string): Error {
   const cause = error instanceof Error ? error.cause : undefined;
   const code = cause && typeof cause === 'object' && 'code' in cause ? cause.code : undefined;
@@ -49,16 +48,20 @@ export class McpHttpClient implements McpClient {
     const timeout = this.o.callTimeoutMs ?? 60_000;
     const deadline = performance.now() + timeout;
     const budget = AbortSignal.any([signal, AbortSignal.timeout(timeout)]);
-    const retry = this.o.runServer && safeReads.has(name);
+    const retry = this.o.runServer === true && isWeaveSafeRead(name);
     for (let attempt = 0; ; attempt++) {
-      budget.throwIfAborted();
       const id = this.nextId;
       try {
+        budget.throwIfAborted();
         const r = await this.request('tools/call', { name, arguments: args }, budget);
-        return foldMcpContent(r['content'], r['isError'] === true);
+        const folded = foldMcpContent(r['content'], r['isError'] === true);
+        return this.o.runServer ? normalizeWeaveResult(folded) : folded;
       } catch (e) {
         if (signal.aborted) void this.post({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: id, reason: 'cancelled' } } as Rpc, AbortSignal.timeout(5000), false).catch(() => undefined);
-        if (!retry || attempt !== 0 || !(e instanceof ConnectionLost) || budget.aborted || performance.now() >= deadline) throw e;
+        if (signal.aborted) throw e;
+        if (retry && attempt === 0 && e instanceof ConnectionLost && !budget.aborted && performance.now() < deadline) continue;
+        if (!this.o.runServer) throw e;
+        return weaveFailureFromError(e, { retryableRead: retry });
       }
     }
   }

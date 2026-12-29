@@ -58,7 +58,10 @@ const historyTokens = (): number => { const s = Session.open({ path: join(dir, '
 
 
 async function startWeaverMcp(sent: Array<Record<string, unknown>> = []): Promise<MockMcp> {
-  return startMockMcp(WEAVE_TOOLS.map((name) => ({ name, description: DESCRIPTION })), (name, args) => { if (name === 'weave_human_send') sent.push(args); return name === 'weave_human_send' ? 'sent to captain' : 'ok'; });
+  return startMockMcp(WEAVE_TOOLS.map((name) => ({ name, description: DESCRIPTION })), (name, args) => {
+    if (name === 'weave_human_send') sent.push(args);
+    return JSON.stringify({ ok: true, data: name === 'weave_human_send' ? 'sent to captain' : 'ok' });
+  });
 }
 const WINDOW = 60_000;
 /** What the ~40 weave_* schemas plus the core tools cost, measured from a real request. */
@@ -128,7 +131,7 @@ describe('at the weaver\'s scale', () => {
     // weave_human_send reached the loopback MCP with the run token and its result went back to the model
     expect(sent).toEqual([{ message: 'The deploy is finished.' }]);
     expect(mcp.calls.find((c) => c.name === 'weave_human_send')!.headers['authorization']).toBe('Bearer run-token');
-    expect(msgs(2).filter((m) => m.role === 'tool').map((m) => String(m.content))).toContain('sent to captain');
+    expect(msgs(2).filter((m) => m.role === 'tool').map((m) => String(m.content))).toContainEqual(JSON.stringify({ ok: true, data: 'sent to captain' }));
 
     // 4. The compacted session resumes and continues.
     mock.script({ chunks: textChunks('Anything else?') });

@@ -664,6 +664,19 @@ export function createThreadsService(ctx: WorkspaceContext, deps: () => CoreServ
       return r ? (row(r) as ChannelThread) : null;
     },
 
+    resolveHumanSendTarget(agentId, candidateThreadIds) {
+      for (const id of new Set(candidateThreadIds)) {
+        let thread: ThreadRow;
+        try { thread = get(id) as ThreadRow; } catch { continue; }
+        if (thread.agentId !== agentId) continue;
+        if (!HUMAN_CHANNELS.includes(kindOf(thread.id))) continue;
+        return { thread, source: 'wake' };
+      }
+      let thread = service.primaryThread();
+      if (!thread) thread = service.bindOrGet('web', `web-${newId()}`, null, 'Web');
+      return { thread, source: 'primary' };
+    },
+
     async notifyHuman(actor, message) {
       let thread = service.primaryThread();
       if (!thread) thread = service.bindOrGet('web', `web-${newId()}`, null, 'Web');

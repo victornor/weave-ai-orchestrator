@@ -52,9 +52,10 @@ Workers may also call `weave_ticket_create` for **child tickets inside their own
 | `weave_worker_message` | `workerId`, `message` — a comment on its ticket plus a wake |
 | `weave_worker_relaunch` | `id`, `note` |
 | `weave_worker_cancel` | `id`, `reason` — leaves the worktree; discarding unlanded work is a human decision |
+| `weave_decision_get` | `id` — a worker ask you own returns the same question form as the wake; a human-owned decision returns a read-only state view with its recorded review (status, note, reviewed head), answer state and merge binding, with no answer authority and no secret names or values |
 | `weave_decision_answer` | `id`, `{key?, text}` — only for decisions the weaver owns |
-| `weave_decision_review` | `decisionId`, `{status: 'looked'\|'concerns', note, waitingOn?}` — mark that you have reviewed a plan, merge or action approval; the note (concern, or why it is clean) appears on the card, and the optional `waitingOn` (≤120 chars) says what the card is still waiting on (e.g. runner CI). Workers cannot call this |
-| `weave_human_send` | `threadId?`, `body` — the only way the weaver's words reach the human |
+| `weave_decision_review` | `decisionId`, `{status: 'looked'\|'concerns', note, waitingOn?}` — mark that you have reviewed a plan, merge or action approval; the note (concern, or why it is clean) appears on the card, and the optional `waitingOn` (≤120 chars) says what the card is still waiting on (e.g. runner CI). On a merge approval the response's `reviewBinding` reports the live head recorded and whether the card context/binding was refreshed to it. Workers cannot call this |
+| `weave_human_send` | `threadId?`, `body` — the only way the weaver's words reach the human. Omit `threadId` for an ordinary reply or system-wake summary: the server resolves the originating human-visible thread or the workspace primary human thread, records the message in `thread_messages`, and returns `messageId`, `threadId`, `deliveryStatus` and `source` (`wake` or `primary`) |
 | `weave_briefing` | — |
 | `weave_project_list` | — |
 | `weave_project_add` | `url`, `opts` — requires a human decision |

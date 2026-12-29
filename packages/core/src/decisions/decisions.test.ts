@@ -2099,4 +2099,90 @@ describe('decisions', () => {
       expect(decisions.get(d.id).relayedFromMessageId).toBeNull();
     });
   });
+
+  describe('review binding alignment and read-only decision state (VS-1135)', () => {
+    const conductor = (): Actor => ({ kind: 'agent', id: h.conductorId, runId: 'run-conductor' });
+    const sha1 = 'a'.repeat(40);
+    const sha2 = 'b'.repeat(40);
+    const bindingOf = (sha: string) => ({
+      mergeBinding: { url: 'https://github.com/acme/api/pull/1', base: 'main', branch: 'ac/x', sha, method: 'squash' },
+    });
+
+    it('refreshes an open merge card context and stored binding head to the resolved review head', async () => {
+      const d = decisions.create(HUMAN, {
+        kind: 'merge_approval', title: 'Merge', context: `Work product: https://github.com/acme/api/pull/1\nac/x@${sha1} → main (merge method: squash)`,
+        target: bindingOf(sha1),
+      });
+      const marked = await decisions.review(conductor(), d.id, { status: 'looked', note: 'clean', reviewedHead: sha2 });
+      expect(marked.weaverReviewedHeadSha).toBe(sha2);
+      expect((marked.target?.['mergeBinding'] as Record<string, unknown>)['sha']).toBe(sha2);
+      expect(marked.context).toContain(`ac/x@${sha2}`);
+      expect(marked.context).toContain('merge method: squash');
+      const fresh = decisions.get(d.id);
+      expect(fresh.weaverReviewedHeadSha).toBe(sha2);
+      expect((fresh.target?.['mergeBinding'] as Record<string, unknown>)).toMatchObject({
+        url: 'https://github.com/acme/api/pull/1', base: 'main', branch: 'ac/x', sha: sha2, method: 'squash',
+      });
+    });
+
+    it('leaves the card binding unchanged when the head matches or no head resolves', async () => {
+      const d = decisions.create(HUMAN, { kind: 'merge_approval', title: 'Merge', context: `ac/x@${sha1}`, target: bindingOf(sha1) });
+      const same = await decisions.review(conductor(), d.id, { status: 'looked', note: 'clean', reviewedHead: sha1 });
+      expect((same.target?.['mergeBinding'] as Record<string, unknown>)['sha']).toBe(sha1);
+      expect(same.context).toBe(`ac/x@${sha1}`);
+      const none = await decisions.review(conductor(), d.id, { status: 'concerns', note: 'check this' });
+      expect(none.weaverReviewedHeadSha).toBeNull();
+      expect((none.target?.['mergeBinding'] as Record<string, unknown>)['sha']).toBe(sha1);
+      expect(none.context).toBe(`ac/x@${sha1}`);
+    });
+
+    it('does not add a merge binding or head to plan and action reviews', async () => {
+      for (const kind of ['plan_approval', 'action_approval'] as const) {
+        const d = decisions.create(HUMAN, { kind, title: kind });
+        const marked = await decisions.review(conductor(), d.id, { status: 'looked', note: 'clean' });
+        expect(marked.target).toBeNull();
+        expect(marked.weaverReviewedHeadSha).toBeNull();
+      }
+    });
+
+    it('decisionState exposes recorded review, answer state, inputs and merge binding without secret names', async () => {
+      const d = decisions.create(HUMAN, {
+        kind: 'merge_approval', title: 'Merge', context: `ac/x@${sha2}`, target: bindingOf(sha2),
+        inputs: [
+          { key: 'token', label: 'Token', type: 'secret', required: true, secretName: 'API_TOKEN' },
+          { key: 'note', label: 'Note', type: 'text', default: 'prefill' },
+        ],
+      });
+      await decisions.review(conductor(), d.id, { status: 'looked', note: 'reviewed at the new head', waitingOn: 'CI', reviewedHead: sha2 });
+      h.db.update('decisions', d.id, {
+        status: 'answered', answerKey: 'approve', answerText: 'go ahead', answeredByKind: 'human', answeredById: 'victor',
+        answeredAt: '2026-09-11T03:05:00.000Z', answerInputsJson: { token: 'SECRET_NAME', note: 'ok' },
+      });
+      const state = decisions.decisionState(h.conductorId, d.id)!;
+      expect(state).toMatchObject({
+        view: 'decision_state', id: d.id, kind: 'merge_approval', owner: 'human', status: 'answered',
+        review: { status: 'looked', note: 'reviewed at the new head', waitingOn: 'CI', reviewedHeadSha: sha2 },
+        answer: { key: 'approve', text: 'go ahead', answeredByKind: 'human', answeredById: 'victor', inputs: { note: 'ok' } },
+        binding: { url: 'https://github.com/acme/api/pull/1', base: 'main', branch: 'ac/x', sha: sha2, method: 'squash' },
+      });
+      expect((state['inputs'] as Array<Record<string, unknown>>)[0]).toEqual({
+        key: 'token', label: 'Token', type: 'secret', required: true, description: undefined, choices: undefined, allowOther: undefined,
+      });
+      expect(JSON.stringify(state)).not.toContain('API_TOKEN');
+      expect(JSON.stringify(state)).not.toContain('SECRET_NAME');
+      expect(JSON.stringify(state)).not.toContain('prefill');
+    });
+
+    it('decisionState is limited to the workspace weaver and its own workspace', () => {
+      const d = decisions.create(HUMAN, { kind: 'question', title: 'Q?' });
+      expect(decisions.decisionState('other-agent', d.id)).toBeNull();
+      h.db.run(
+        'INSERT INTO workspaces (id, slug, name, ticket_prefix, status, root_path, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)',
+        ['foreign', 'foreign', 'Foreign', 'FOREIGN', 'active', '/tmp/foreign', d.createdAt, d.createdAt],
+      );
+      h.db.update('decisions', d.id, { workspaceId: 'foreign' });
+      expect(decisions.decisionState(h.conductorId, d.id)).toBeNull();
+    });
+  });
+
 });

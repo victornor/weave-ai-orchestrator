@@ -99,17 +99,29 @@ describe('a turn', () => {
     expect(msgs[3]!.content).toBe('question two');
   });
 
-  it('calls weave_* over MCP with the run bearer header and returns the text', async () => {
-    mcp = await startMockMcp([{ name: 'weave_ticket_get' }], (n, a) => `ticket ${String(a['id'])}`);
+  it('calls weave_* over MCP with the run bearer header and returns the envelope', async () => {
+    mcp = await startMockMcp([{ name: 'weave_ticket_get' }], (n, a) => JSON.stringify({ ok: true, data: { id: a['id'] } }));
     mock.script({ chunks: toolCallChunks([{ id: 'm1', name: 'weave_ticket_get', args: '{"id":"VS-9"}' }]) }, { chunks: textChunks('ok') });
     const h = harness();
     await runAgentTurn(makeInit({ mcpServers: { 'weave-ai': { url: mcp.url, headers: { Authorization: 'Bearer run-token-1' } } } }), h.io, new AbortController().signal, fast);
     expect(mcp.calls).toHaveLength(1);
     expect(mcp.calls[0]!.headers['authorization']).toBe('Bearer run-token-1');
-    expect(h.events.find((e) => e.type === 'tool.result')!.payload['content']).toBe('ticket VS-9');
+    expect(JSON.parse(String(h.events.find((e) => e.type === 'tool.result')!.payload['content']))).toEqual({ ok: true, data: { id: 'VS-9' } });
     const names = (mock.requests[0]!.body['tools'] as Array<{ function: { name: string } }>).map((t) => t.function.name);
     expect(names).toEqual(expect.arrayContaining(['read', 'bash', 'weave_ticket_get']));
     expect(JSON.stringify(mock.requests.map((q) => q.body))).not.toContain('run-token-1');
+  });
+
+  it('normalizes a plain-text Weave tool failure into a JSON envelope before the model sees it', async () => {
+    mcp = await startMockMcp([{ name: 'weave_briefing' }], () => 'plain error text');
+    mock.script({ chunks: toolCallChunks([{ id: 'b1', name: 'weave_briefing', args: '{}' }]) }, { chunks: textChunks('retry later') });
+    const h = harness();
+    await runAgentTurn(makeInit({ mcpServers: { 'weave-ai': { url: mcp.url } } }), h.io, new AbortController().signal, fast);
+    const content = String(h.events.find((e) => e.type === 'tool.result')!.payload['content']);
+    expect(content).not.toContain('plain error text');
+    expect(JSON.parse(content)).toMatchObject({ ok: false, error: { code: 'internal', retryable: false } });
+    const sentToModel = (mock.requests[1]!.body['messages'] as Array<{ role: string; content: string }>).find((m) => m.role === 'tool');
+    expect(JSON.parse(String(sentToModel!.content))).toMatchObject({ ok: false, error: { code: 'internal' } });
   });
 
   it('ends the turn with tooling/mcp_unavailable when the Weave server cannot be listed', async () => {

@@ -251,9 +251,11 @@ export interface DecisionsService {
    * concern-held approving option — supplied on any other answer, they are accepted but ignored.
    * `relayFromMessageId` (VS-310) records the human's words from the message they were sent in; the
    * caller must be the workspace weaver, the decision must be human-owned, and the message must be an
-   * inbound human message in this workspace's thread.
+   * inbound human message in this workspace's thread. `relayMode: 'answer'` (VS-1136) lets that
+   * verified prose close a mandatory structured card as the answer without filling required inputs;
+   * it requires `relayFromMessageId` and leaves `answerInputs` unset.
    */
-  answer(actor: Actor, id: string, answer: { key?: string; text?: string; remember?: boolean; inputs?: S.DecisionAnswerInputs; reuseSecretKeys?: string[]; overrideHold?: boolean; overrideReason?: string; relayFromMessageId?: string; dictated?: boolean }): Promise<S.Decision>;
+  answer(actor: Actor, id: string, answer: { key?: string; text?: string; remember?: boolean; inputs?: S.DecisionAnswerInputs; reuseSecretKeys?: string[]; overrideHold?: boolean; overrideReason?: string; relayFromMessageId?: string; relayMode?: 'auto' | 'answer'; dictated?: boolean }): Promise<S.Decision>;
   /**
    * Asserted conductor review of a plan/merge/action card (VS-223). Actor must be the workspace
    * conductor. `reviewedHead` (VS-365) is the head the mark was made against, recorded so a held

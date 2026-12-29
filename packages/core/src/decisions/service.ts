@@ -656,7 +656,7 @@ export function createDecisionsService(ctx: WorkspaceContext, deps: () => CoreSe
       const raw = supplied[input.key];
       const empty = raw === undefined || raw === null || (typeof raw === 'string' && raw.trim() === '') || (Array.isArray(raw) && raw.length === 0);
       if (empty) {
-        if (input.required) throw new OcError('validation', `input "${input.key}" (${input.label}) is required`);
+        if (input.required) throw new OcError('validation', `input "${input.key}" (${input.label}) is required; supply a value for every required input or complete the card`);
         continue; // An optional input left empty is absent, never present and empty.
       }
       if (input.type === 'single_choice') {
@@ -727,7 +727,7 @@ export function createDecisionsService(ctx: WorkspaceContext, deps: () => CoreSe
       throw new OcError('validation', `decision ${d.id} is owned by the weaver and is answered directly`);
     }
     if (!(ASKABLE_DECISION_KINDS as readonly string[]).includes(d.kind) || d.inputs.some(i => i.type === 'secret')) {
-      throw new OcError('forbidden', 'approvals and secret inputs require the human card');
+      throw new OcError('forbidden', 'approvals and secret inputs require the human card; secrets are never relayed in prose');
     }
     const m = db.get<{
       id: string; direction: string; authorKind: string; body: string; createdAt: string;
@@ -762,12 +762,15 @@ export function createDecisionsService(ctx: WorkspaceContext, deps: () => CoreSe
   async function answer(
     actor: Actor,
     id: string,
-    ans: { key?: string; text?: string; remember?: boolean; inputs?: DecisionAnswerInputs; reuseSecretKeys?: string[]; overrideHold?: boolean; overrideReason?: string; relayFromMessageId?: string; dictated?: boolean },
+    ans: { key?: string; text?: string; remember?: boolean; inputs?: DecisionAnswerInputs; reuseSecretKeys?: string[]; overrideHold?: boolean; overrideReason?: string; relayFromMessageId?: string; relayMode?: 'auto' | 'answer'; dictated?: boolean },
   ): Promise<Decision> {
     const d = get(id);
     if (d.status !== 'open') {
       const supersededBy = d.status === 'superseded' ? replacementFor(d) : null;
       throw new OcError('wrong_status', `decision ${id} is ${d.status}`, { status: d.status, ...(supersededBy ? { supersededBy } : {}) });
+    }
+    if (ans.relayMode === 'answer' && ans.relayFromMessageId === undefined) {
+      throw new OcError('validation', 'relayMode "answer" requires relayFromMessageId naming the human message on a human-owned decision');
     }
     if (ans.reuseSecretKeys !== undefined && ans.relayFromMessageId !== undefined) {
       throw new OcError('forbidden', 'secret reuse cannot be relayed');
@@ -784,9 +787,10 @@ export function createDecisionsService(ctx: WorkspaceContext, deps: () => CoreSe
     const relayFrom = ans.relayFromMessageId !== undefined ? validateRelayMessage(actor, d, ans.relayFromMessageId) : null;
     if (relayFrom) {
       if (ans.text !== undefined && ans.text !== relayFrom.body) throw new OcError('validation', 'relay text differs from the original message');
-      if (Object.keys(ans.inputs ?? {}).length) throw new OcError('validation', 'complete inputs on the card');
-      if (!d.allowFreeText || d.inputs.some(i => i.required)) {
-        if (ans.key !== undefined) throw new OcError('validation', 'complete required choices on the card');
+      if (Object.keys(ans.inputs ?? {}).length) throw new OcError('validation', 'relay cannot supply input values; send relayMessageId alone, or add relayMode "answer" to record the verbatim prose without filling required fields');
+      const structured = !d.allowFreeText || d.inputs.some(i => i.required);
+      if (structured && ans.relayMode !== 'answer') {
+        if (ans.key !== undefined) throw new OcError('validation', `decision ${id} has required inputs or disabled free text; omit key to keep the prose pending, or pass relayMode "answer" to record the verbatim prose without filling required fields`);
         return tx(db, () => {
           if (find(id)?.status !== 'open') throw new OcError('wrong_status', 'decision is no longer open');
           db.run(`INSERT INTO decision_responses (decision_id, message_id, body, recorded_by, recorded_at)
@@ -801,6 +805,7 @@ export function createDecisionsService(ctx: WorkspaceContext, deps: () => CoreSe
       }
       ans = { ...ans, text: relayFrom.body };
     }
+    const proseOnlyAnswer = !!relayFrom && ans.relayMode === 'answer';
     // VS-266 / VS-281 / VS-474: an approving answer on a still-open review-carrying decision is held
     // in three cases. The weaver marked `concerns` (VS-266 — every actor, including the system actor,
     // so an unattended merge cannot silently override a stated objection). Or the weaver has not
@@ -845,13 +850,14 @@ export function createDecisionsService(ctx: WorkspaceContext, deps: () => CoreSe
     if (ans.key && d.options.length && !d.options.some((o) => o.key === ans.key)) {
       throw new OcError('validation', `unknown option "${ans.key}"`, { options: d.options.map((o) => o.key) });
     }
-    if (!ans.key && !d.allowFreeText && !hasInputs) throw new OcError('validation', 'this decision requires one of its options');
+    if (!ans.key && !d.allowFreeText && !hasInputs && !proseOnlyAnswer) throw new OcError('validation', 'this decision requires one of its options');
 
     // Validate, then settle the secrets, then record — in that order, and all of it before the row
     // is touched: nothing about this answer is written until every value has somewhere to live.
-    const checked = hasInputs ? validateAnswerInputs(d, suppliedInputs, reused) : {};
+    // Explicit prose-answer relay mode records the human's words without fabricating input values.
+    const checked = hasInputs && !proseOnlyAnswer ? validateAnswerInputs(d, suppliedInputs, reused) : {};
     // A reference must never reach settleSecrets: it would replace the credential with its name.
-    const answerInputs = reused ? { ...checked, ...Object.fromEntries(reused) } : hasInputs ? settleSecrets(actor, d, checked) : null;
+    const answerInputs = proseOnlyAnswer ? null : reused ? { ...checked, ...Object.fromEntries(reused) } : hasInputs ? settleSecrets(actor, d, checked) : null;
 
     const key = ans.key ?? null;
     const text = ans.text ?? null;

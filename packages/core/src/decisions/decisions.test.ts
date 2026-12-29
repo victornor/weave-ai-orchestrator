@@ -2039,6 +2039,85 @@ describe('decisions', () => {
       expect(decisions.get(d.id).responses).toHaveLength(2);
     });
 
+    it('closes a card with a required text input in explicit prose-answer mode (VS-1136)', async () => {
+      const d = decisions.create(WEAVER(), { kind: 'question', title: 'Provider evidence', askedByAgentId: h.conductorId,
+        inputs: [{ key: 'confirmation', label: 'Explanation and eligible product', type: 'multiline', required: true }] });
+      const body = '  Skip contacting them.\nFind alternatives.  ';
+      const msg = message({ linked: d.id, body });
+      const answered = await decisions.answer(WEAVER(), d.id, { relayFromMessageId: msg, relayMode: 'answer', remember: true });
+      expect(answered).toMatchObject({ status: 'answered', answerText: body, answerKey: null, answerInputs: null,
+        answerAuthorKind: 'human', relayedFromMessageId: msg });
+      await new Promise((r) => setImmediate(r));
+      expect(wake.calls.find((c) => c.input.source === 'decision_answered')?.input.payload)
+        .toMatchObject({ decisionId: d.id, answer: { key: null, text: body } });
+      expect(h.events.some((e) => e.type === 'decision.answered')).toBe(true);
+      expect(knowledge.appendDecision).toHaveBeenCalledTimes(1);
+      await expect(decisions.answer(WEAVER(), d.id, { relayFromMessageId: msg, relayMode: 'answer' }))
+        .rejects.toMatchObject({ code: 'wrong_status' });
+    });
+
+    it('does not fabricate a required single-choice answer from prose, but explicit mode still closes it (VS-1136)', async () => {
+      const d = decisions.create(WEAVER(), { kind: 'concern', title: 'Periods', askedByAgentId: h.conductorId,
+        inputs: [{ key: 'period', label: 'Period', type: 'single_choice', required: true,
+          choices: [{ key: 'day', label: 'Day' }, { key: 'week', label: 'Week' }] }] });
+      const body = 'Neither works; use a monthly cycle.';
+      const msg = message({ linked: d.id, body });
+      const pending = await decisions.answer(WEAVER(), d.id, { relayFromMessageId: msg });
+      expect(pending).toMatchObject({ status: 'open', answerInputs: null, answerKey: null, answerText: null,
+        responses: [{ messageId: msg, body }] });
+      await expect(decisions.answer(HUMAN, d.id, { text: 'x' })).rejects.toThrow(/"period".*is required/);
+      const answered = await decisions.answer(WEAVER(), d.id, { relayFromMessageId: msg, relayMode: 'answer' });
+      expect(answered).toMatchObject({ status: 'answered', answerText: body, answerKey: null, answerInputs: null,
+        relayedFromMessageId: msg, responses: [{ messageId: msg, body }] });
+    });
+
+    it('closes a free-text-disabled card in explicit prose-answer mode while keeping default pending (VS-1136)', async () => {
+      const d = decisions.create(WEAVER(), { kind: 'gate_finding', owner: 'human', title: 'Pick one', allowFreeText: false,
+        options: [{ key: 'keep', label: 'Keep' }, { key: 'drop', label: 'Drop' }] });
+      const body = 'Neither option is acceptable yet.';
+      const msg = message({ linked: d.id, body });
+      const pending = await decisions.answer(WEAVER(), d.id, { relayFromMessageId: msg });
+      expect(pending).toMatchObject({ status: 'open', answerKey: null, answerText: null, responses: [{ body }] });
+      const answered = await decisions.answer(WEAVER(), d.id, { relayFromMessageId: msg, relayMode: 'answer' });
+      expect(answered).toMatchObject({ status: 'answered', answerText: body, answerKey: null, answerInputs: null });
+    });
+
+    it('never relays prose into a secret input even in explicit answer mode (VS-1136)', async () => {
+      const d = decisions.create(WEAVER(), { kind: 'question', title: 'Credential',
+        inputs: [{ key: 'token', label: 'Token', type: 'secret', required: true, secretName: 'TEST_TOKEN' }] });
+      const msg = message({ linked: d.id, body: `[decision:${d.id}] the value is synthetic-only` });
+      await expect(decisions.answer(WEAVER(), d.id, { relayFromMessageId: msg, relayMode: 'answer' }))
+        .rejects.toMatchObject({ code: 'forbidden' });
+      expect(decisions.get(d.id)).toMatchObject({ status: 'open', answerText: null, relayedFromMessageId: null });
+      expect(decisions.get(d.id).responses).toBeUndefined();
+      expect(h.events.some((e) => e.type === 'decision.answered')).toBe(false);
+    });
+
+    it('requires a relay message for explicit answer mode and keeps approvals refused (VS-1136)', async () => {
+      const d = askedByWeaver();
+      await expect(decisions.answer(WEAVER(), d.id, { relayMode: 'answer' })).rejects.toMatchObject({ code: 'validation' });
+      expect(decisions.get(d.id).status).toBe('open');
+      const approval = decisions.create(WEAVER(), { kind: 'plan_approval', title: 'Approve?' });
+      await expect(decisions.answer(WEAVER(), approval.id, {
+        relayFromMessageId: message({ linked: approval.id }), relayMode: 'answer',
+      })).rejects.toMatchObject({ code: 'forbidden' });
+      expect(decisions.get(approval.id).status).toBe('open');
+    });
+
+    it('makes structured relay refusals actionable (VS-1136)', async () => {
+      const d = decisions.create(WEAVER(), { kind: 'question', title: 'Needs text',
+        inputs: [{ key: 'notes', label: 'Notes', type: 'text', required: true }] });
+      const linked = message({ linked: d.id, body: 'some prose' });
+      await expect(decisions.answer(WEAVER(), d.id, { relayFromMessageId: linked, key: 'x' }))
+        .rejects.toThrow(/relayMode "answer"/);
+      await expect(decisions.answer(WEAVER(), d.id, { relayFromMessageId: linked, inputs: { notes: 'x' } }))
+        .rejects.toThrow(/relay cannot supply input values/);
+      const secretCard = decisions.create(WEAVER(), { kind: 'question', title: 'Secret',
+        inputs: [{ key: 'token', label: 'Token', type: 'secret', secretName: 'TEST_TOKEN' }] });
+      await expect(decisions.answer(WEAVER(), secretCard.id, { relayFromMessageId: message({ linked: secretCard.id }) }))
+        .rejects.toThrow(/secrets are never relayed in prose/);
+    });
+
     it('preserves a rejected audience split through explicit dismissal (VS-1076)', async () => {
       const d = decisions.create(WEAVER(), { kind: 'question', title: 'Periods', askedByAgentId: h.conductorId,
         inputs: ['fans', 'subs'].map(key => ({ key, label: key, type: 'single_choice' as const, required: true,

@@ -118,15 +118,19 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
     const rid = String(fileWork[0]!.payload['routineId'] ?? '');
     const cap = Number(fileWork[0]!.payload['maxTicketsPerFire'] ?? 3);
     const prefix = `routine:${rid}:`;
-    let next = input;
-    if (!next.originKind) {
-      next = { ...next, originKind: 'routine', originFingerprint: next.originFingerprint ?? `${prefix}${newId()}` };
-    }
+    const next = {
+      ...input,
+      originKind: 'routine',
+      originFingerprint: input.originFingerprint?.startsWith(prefix) ? input.originFingerprint : `${prefix}${newId()}`,
+    };
     const n = db.get<{ n: number }>(
-      `SELECT COUNT(*) n FROM tickets WHERE workspace_id = ? AND origin_kind = 'routine' AND origin_fingerprint LIKE ? AND (created_run_id = ? OR status NOT IN ('done','cancelled'))`,
+      `SELECT COUNT(*) n FROM tickets WHERE workspace_id = ? AND origin_kind = 'routine' AND origin_fingerprint LIKE ? AND created_run_id = ?`,
       [ws, `${prefix}%`, actor.runId],
     )?.n ?? 0;
-    if (n >= cap) throw new OcError('validation', `this scheduled task may file at most ${cap} ticket(s) per fire`);
+    if (n >= cap) {
+      const remaining = Math.max(0, cap - n);
+      throw new OcError('validation', `this scheduled task may file at most ${cap} ticket(s) per fire (${n} filed this fire, ${remaining} remaining)`, { routineId: rid, limit: cap, filed: n, remaining });
+    }
     return next;
   }
 

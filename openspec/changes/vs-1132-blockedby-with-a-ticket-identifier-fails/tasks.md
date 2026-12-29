@@ -7,4 +7,4 @@
 ## 2. Tests and Verification
 
 - [x] 2.1 Add tests covering create and transition with identifier, internal ID, mixed/case-insensitive references, unknown/other-workspace ID, cross-project ID, cycle, and atomic rejection preserving state; run the tickets core test file.
-- [ ] 2.2 Run the core and UI suites with the project's test commands and confirm `openspec validate vs-1132-blockedby-with-a-ticket-identifier-fails --strict` passes.
+- [x] 2.2 Run the core and UI suites with the project's test commands and confirm `openspec validate vs-1132-blockedby-with-a-ticket-identifier-fails --strict` passes.

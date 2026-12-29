@@ -170,6 +170,18 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
     if (!t) throw new OcError('not_found', `ticket ${idOrIdentifier} not found`);
     return t;
   }
+  function resolveBlockers(references: string[], targetProjectId: string | null): string[] {
+    return [...new Set(references.map((reference) => {
+      const blocker = find(reference);
+      if (!blocker) {
+        throw new OcError('not_found', `blocker ${JSON.stringify(reference)} not found in this workspace. Supply a ticket identifier or internal ID from this workspace.`);
+      }
+      if (targetProjectId && blocker.projectId && blocker.projectId !== targetProjectId) {
+        throw new OcError('validation', `blocker ${JSON.stringify(reference)} belongs to a different project`, { reference, blockerId: blocker.id });
+      }
+      return blocker.id;
+    }))];
+  }
   function project(id: string | null): ProjectRow | null {
     if (!id) return null;
     return db.get<ProjectRow>('SELECT id, slug, git_url, default_branch, landing_branch, clone_path, openspec_enabled, policies_json FROM projects WHERE id = ?', [id]) ?? null;
@@ -941,13 +953,7 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
     }
     const t = get(id);
     const to = input.to;
-    const blockerIds = input.blockedBy && [...new Set(input.blockedBy.map((reference) => {
-      const blocker = find(reference);
-      if (!blocker) {
-        throw new OcError('not_found', `blocker ${JSON.stringify(reference)} not found in this workspace. Supply a ticket identifier or internal ID from this workspace.`);
-      }
-      return blocker.id;
-    }))];
+    const blockerIds = input.blockedBy && resolveBlockers(input.blockedBy, t.projectId);
     checkTransition(t.kind, t.status, to, facts(t, { ...input, blockedBy: blockerIds }));
 
     // Async gates run before the write transaction opens.
@@ -1283,8 +1289,6 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
       }
       input = applyRoutineFilingPolicy(actor, input);
       if (input.parentId && !find(input.parentId)) throw new OcError('not_found', `parent ticket ${input.parentId} not found`);
-      const blockedBy = input.blockedBy ?? [];
-      for (const b of blockedBy) if (!find(b)) throw new OcError('not_found', `blocker ${b} not found`);
       // Create can assign in the same call (`assigneeRoleId`), so it applies the same guards
       // `assign` does: the role must exist, not be retired, and belong to the ticket's project.
       if (input.assigneeRoleId) {
@@ -1301,6 +1305,7 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
           input = { ...input, projectId: role.projectId };
         }
       }
+      const blockedBy = resolveBlockers(input.blockedBy ?? [], input.projectId ?? null);
       const workerModelId = resolveWorkerModelId(input.workerModelId);
       return tx(db, () => {
         const number = allocateNumber();
@@ -1428,11 +1433,11 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
 
     setBlockers(actor, id, blockedBy) {
       const t = get(id);
-      for (const b of blockedBy) if (!find(b)) throw new OcError('not_found', `blocker ${b} not found`);
-      assertNoCycle(t.id, blockedBy);
+      const blockerIds = resolveBlockers(blockedBy, t.projectId);
+      assertNoCycle(t.id, blockerIds);
       return tx(db, () => {
         db.run('DELETE FROM ticket_relations WHERE ticket_id = ? AND kind = ?', [t.id, 'blocks']);
-        for (const b of blockedBy) db.insert('ticket_relations', { ticketId: t.id, relatedTicketId: b, kind: 'blocks' });
+        for (const b of blockerIds) db.insert('ticket_relations', { ticketId: t.id, relatedTicketId: b, kind: 'blocks' });
         const open = blockersOf(t.id).filter((b) => b.status !== 'done');
         const patch: Record<string, unknown> = {};
         if (open.length && !TERMINAL.has(t.status) && t.status !== 'blocked') {
@@ -1446,7 +1451,7 @@ export function createTicketsService(ctx: WorkspaceContext, deps: () => CoreServ
           patch.blockedFromStatus = null;
         }
         const next = touch(t.id, patch);
-        recordActivity(db, ws, actor, 'ticket.blockers', 'ticket', t.id, { blockedBy, status: next.status }, t.id);
+        recordActivity(db, ws, actor, 'ticket.blockers', 'ticket', t.id, { blockedBy: blockerIds, status: next.status }, t.id);
         ctx.events.emit('ticket.updated', 'ticket', t.id, next);
         if (patch.status) {
           ctx.events.emit('ticket.status', 'ticket', t.id, next);

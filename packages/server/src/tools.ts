@@ -1178,8 +1178,9 @@ export const TOOLS: ToolDef[] = [
       inputs: z.record(z.string(), z.union([z.string(), z.array(z.string())])).optional(),
       reuseSecretKeys: z.array(z.string().min(1)).min(1).optional(),
       relayMessageId: z.string().min(1).optional(),
+      relayMode: z.enum(['auto', 'answer']).optional(),
     }),
-    description: 'Answer a decision you own with a key, text or inputs keyed by field (string or string array). Required fields and choices are validated and sent as answerInputs. For a worker question you own, pass reuseSecretKeys as a list of declared secret input keys already bound to the worker. Use inputs only for non-secret fields alongside reuse. Never pass a credential or put its name in inputs to request reuse. For human-owned question, concern or gate_finding, send id and relayMessageId alone. The server reads verbatim inbound human prose linked by [decision:<id>] in the message or the weaver prompt it replies to. Only map a key for an exact, unambiguous selection on a prose card. Never infer consent or supply inputs. Required fields or disabled free text return relayOutcome=pending and leave the card open for human completion or dismissal. Only answered closes it. Use the card for unlinked replies, approvals and secrets.',
+    description: 'Answer a decision you own with a key, text or inputs keyed by field (string or string array). Required fields and choices are validated and sent as answerInputs. For a worker question you own, pass reuseSecretKeys as a list of declared secret input keys already bound to the worker. Use inputs only for non-secret fields alongside reuse. Never pass a credential or put its name in inputs to request reuse. For human-owned question, concern or gate_finding, send id and relayMessageId alone. The server reads verbatim inbound human prose linked by [decision:<id>] in the message or the weaver prompt it replies to. Only map a key for an exact, unambiguous selection on a prose card. Never infer consent or supply inputs. Required fields or disabled free text return relayOutcome=pending and leave the card open for human completion or dismissal; pass relayMode="answer" with id and relayMessageId to close the card with the verbatim prose instead, leaving required input values unfilled. Only answered closes it. Secrets and approvals always need the human card. Use the card for unlinked replies, approvals and secrets.',
     handler: async (ctx, i) => {
       const d = svc(ctx).decisions.get(i.id);
       if (i.reuseSecretKeys && (i.relayMessageId || d.owner !== 'weaver' || d.kind !== 'question')) {
@@ -1189,11 +1190,20 @@ export const TOOLS: ToolDef[] = [
         // VS-310: only a kind an agent may raise can be recorded from the human's message. Every
         // approval keeps the same forbidden answer it has always had, whatever the human wrote.
         if (!(ASKABLE_DECISION_KINDS as readonly string[]).includes(d.kind)) throw new OcError('forbidden', `decision ${i.id} is owned by the human`);
-        if (!i.relayMessageId) throw new OcError('validation', `recording ${d.kind} "${d.title}" from the human's words requires the id of the message it came from`);
-        if (i.inputs && Object.keys(i.inputs).length) throw new OcError('validation', `decision ${i.id} is human-owned and its inputs must be answered on the card`);
-        const result = await svc(ctx).decisions.answer(ctx.actor, i.id, { key: i.key, text: i.text, remember: i.remember, relayFromMessageId: i.relayMessageId });
-        return { ...result, relayOutcome: result.status === 'open' ? 'pending' : 'answered' };
+        if (!i.relayMessageId) {
+          throw new OcError('validation', `recording ${d.kind} "${d.title}" from the human's words requires relayMessageId naming the message it came from (relayMode "answer" also needs it); use the card for unlinked replies, approvals and secrets`);
+        }
+        if (i.inputs && Object.keys(i.inputs).length) {
+          throw new OcError('validation', `decision ${i.id} is human-owned; its inputs cannot be passed by the weaver. Relay the human's message with id and relayMessageId alone, or add relayMode "answer" to close it with the verbatim prose without filling required fields; secret inputs must be entered on the card`);
+        }
+        const result = await svc(ctx).decisions.answer(ctx.actor, i.id, { key: i.key, text: i.text, remember: i.remember, relayFromMessageId: i.relayMessageId, relayMode: i.relayMode });
+        return {
+          ...result,
+          relayOutcome: result.status === 'open' ? 'pending' : 'answered',
+          ...(result.status === 'open' ? { relayHint: 'Pass relayMode "answer" with id and relayMessageId to record the verbatim prose as the answer without filling required fields, or ask the human to complete the card.' } : {}),
+        };
       }
+      if (i.relayMode === 'answer') throw new OcError('validation', `decision ${i.id} is yours to answer directly; relayMode "answer" applies only with relayMessageId on a human-owned decision`);
       if (i.relayMessageId) throw new OcError('validation', `decision ${i.id} is yours to answer directly; a relay names a message from the human`);
       return svc(ctx).decisions.answer(ctx.actor, i.id, { key: i.key, text: i.text, remember: i.remember, inputs: i.inputs, reuseSecretKeys: i.reuseSecretKeys });
     },

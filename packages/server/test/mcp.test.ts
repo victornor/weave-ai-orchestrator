@@ -351,6 +351,54 @@ describe('MCP endpoint', () => {
     await client.close();
   });
 
+  it('records explicit prose answers for required inputs while keeping pending default and secret refusal (VS-1136)', async () => {
+    const { client, h } = await connect({ ...WORKER, agentKind: 'weaver', ticketId: null, agentId: 'ag_conductor' });
+    const actor = { kind: 'agent' as const, id: 'ag_conductor' };
+    const db = h.runtime.ctx.db;
+    const service = h.runtime.services.decisions = createDecisionsService(h.runtime.ctx, () => h.runtime.services);
+    db.insert('channels', { id: 'channel', workspaceId: 'ws1', kind: 'web', configJson: {}, status: 'active' });
+    db.insert('channel_threads', { id: 'thread', channelId: 'channel', agentId: actor.id, createdAt: new Date().toISOString() });
+    const card = (over: Partial<Parameters<typeof service.create>[1]> = {}) => service.create(actor, { kind: 'question', owner: 'human', title: 'Structured', ...over });
+    const link = (d: { id: string }, body: string) => {
+      const messageId = 'msg-' + d.id;
+      db.insert('thread_messages', { id: messageId, threadId: 'thread', direction: 'inbound', authorKind: 'human',
+        authorId: 'person', body: `[decision:${d.id}] ${body}`, createdAt: new Date().toISOString() });
+      return { messageId, body: `[decision:${d.id}] ${body}` };
+    };
+    const relay = async (id: string, args: Record<string, unknown> = {}) => {
+      const res = await client.callTool({ name: 'weave_decision_answer', arguments: { id, ...args } });
+      return JSON.parse((res.content as Array<{ text: string }>)[0]!.text);
+    };
+
+    const textCard = card({ inputs: [{ key: 'notes', label: 'Notes', type: 'multiline', required: true }] });
+    const textMsg = link(textCard, 'Ship the short plan.');
+    const pending = await relay(textCard.id, { relayMessageId: textMsg.messageId });
+    expect(pending.data).toMatchObject({ status: 'open', relayOutcome: 'pending' });
+    expect(pending.data.relayHint).toContain('relayMode "answer"');
+    const inputsRefused = await relay(textCard.id, { relayMessageId: textMsg.messageId, inputs: { notes: 'x' } });
+    expect(inputsRefused.error).toMatchObject({ code: 'validation' });
+    expect(inputsRefused.error.message).toContain('relayMode "answer"');
+    const answered = await relay(textCard.id, { relayMessageId: textMsg.messageId, relayMode: 'answer' });
+    expect(answered.data).toMatchObject({ status: 'answered', relayOutcome: 'answered', answerText: textMsg.body,
+      answerInputs: null, relayedFromMessageId: textMsg.messageId });
+
+    const choiceCard = card({ inputs: [{ key: 'period', label: 'Period', type: 'single_choice', required: true,
+      choices: [{ key: 'day', label: 'Day' }, { key: 'week', label: 'Week' }] }] });
+    const choiceMsg = link(choiceCard, 'Use a monthly cycle.');
+    expect((await relay(choiceCard.id, { relayMessageId: choiceMsg.messageId })).data)
+      .toMatchObject({ status: 'open', relayOutcome: 'pending' });
+    expect((await relay(choiceCard.id, { relayMessageId: choiceMsg.messageId, relayMode: 'answer' })).data)
+      .toMatchObject({ status: 'answered', relayOutcome: 'answered', answerText: choiceMsg.body, answerInputs: null, answerKey: null });
+
+    const secretCard = card({ inputs: [{ key: 'token', label: 'Token', type: 'secret', required: true, secretName: 'TEST_TOKEN' }] });
+    const secretMsg = link(secretCard, 'synthetic-only');
+    expect((await relay(secretCard.id, { relayMessageId: secretMsg.messageId, relayMode: 'answer' })).error)
+      .toMatchObject({ code: 'forbidden' });
+    expect(service.get(secretCard.id)).toMatchObject({ status: 'open', answerText: null, relayedFromMessageId: null });
+    expect(service.get(secretCard.id).responses).toBeUndefined();
+    await client.close();
+  });
+
   it('requires the message on a human-owned card and refuses a relay on the weaver\'s own (VS-310)', async () => {
     const { client, h } = await connect({ ...WORKER, agentKind: 'weaver', ticketId: null, agentId: 'ag_conductor' });
     const weaver = { kind: 'agent', id: 'ag_conductor' } as never;

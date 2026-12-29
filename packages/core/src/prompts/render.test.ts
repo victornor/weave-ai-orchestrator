@@ -319,11 +319,13 @@ describe('prompt rendering', () => {
 
   describe('shipped charter and brief templates read their renderer data (VS-247)', () => {
     /** A fresh task ticket and worker per call: `agents.ticket_id` is unique per live worker. */
+    let freshSeq = 800;
     const freshWorker = (over: Record<string, unknown>): Agent => {
       const otherTicketId = newId();
       const now = nowIso();
+      const number = freshSeq++;
       h.db.insert('tickets', {
-        id: otherTicketId, workspaceId: h.workspaceId, projectId: h.projectId, number: 800, identifier: 'TST-800',
+        id: otherTicketId, workspaceId: h.workspaceId, projectId: h.projectId, number, identifier: `TST-${number}`,
         kind: 'task', title: 'Curate project knowledge (api)', description: '', status: 'todo', priority: 'low',
         assigneeRoleId: h.roleId, createdByKind: 'agent', originKind: 'curation', createdAt: now, updatedAt: now,
       });
@@ -355,7 +357,7 @@ describe('prompt rendering', () => {
       const clonePath = h.db.get<{ clonePath: string }>('SELECT clone_path FROM projects WHERE id = ?', [h.projectId])!.clonePath;
       const brief = renderBrief(h.ctx, h.deps, freshWorker({ worktreePath: null, branch: null }));
       expect(brief).toContain('This is a curation ticket and has no worktree of its own');
-      expect(brief).toContain('`work/` is the project\'s primary clone, read-only');
+      expect(brief).toContain('`work/` resolves to the project\'s primary clone, read-only');
       // VS-256: the brief states the real, absolute clone path, not the unbacked literal `work/`.
       expect(brief).toContain(`Its absolute path is \`${clonePath}\`.`);
       expect(brief).toContain('never write to it, never commit, never push');
@@ -363,6 +365,21 @@ describe('prompt rendering', () => {
       expect(brief).not.toContain('Your worktree is');
       expect(brief).not.toContain('Before anything else, call `weave_worktree_status`');
       expect(brief).not.toMatch(/\{\{[#/]?[a-z]/i);
+    });
+
+    it.runIf(existsSync(SHIPPED_TEMPLATES))('the shipped worker instructions give a no-worktree curator the read-only contract', () => {
+      h.ctx.templatesDir = SHIPPED_TEMPLATES;
+      const curator = freshWorker({ worktreePath: null, branch: null });
+      const instructions = renderWorkerInstructions(h.ctx, h.deps, curator);
+      expect(instructions).toContain('read-only checkout is `work/`');
+      expect(instructions).toContain('do not call `weave_worktree_status`');
+      expect(instructions).toContain('never write to it, never commit and never push');
+      expect(instructions).not.toMatch(/your worktree is `work\/`/);
+      expect(instructions).not.toMatch(/\{\{[#/]?[a-z]/i);
+
+      const ordinary = renderWorkerInstructions(h.ctx, h.deps, freshWorker({ worktreePath: '/tmp/ac-tst-800/work', branch: 'ac/tst-800-curate' }));
+      expect(ordinary).toMatch(/your worktree is `work\/`/);
+      expect(ordinary).toContain('`weave_worktree_status`');
     });
 
     it.runIf(existsSync(SHIPPED_TEMPLATES))('states the moment the checkout was verified fresh, when the engine recorded one (VS-256)', () => {

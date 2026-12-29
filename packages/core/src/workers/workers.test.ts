@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { newId, nowIso } from '@weave-ai/db';
@@ -80,7 +80,7 @@ describe('workers', () => {
     h.services.roles = createRolesService(h.ctx, h.deps);
     h.services.tickets = {
       comment: vi.fn(() => ({ id: 'c1' })),
-      create: vi.fn(() => seedTicket({ number: 9, identifier: 'TST-9', kind: 'task', title: 'Curate project knowledge (api)' })),
+      create: vi.fn(() => seedTicket({ number: 9, identifier: 'TST-9', kind: 'task', title: 'Curate project knowledge (api)', originKind: 'curation' })),
       transition: vi.fn(async () => ({})),
     } as never;
     h.services.runs = { cancel: vi.fn(async () => undefined) } as never;
@@ -1400,11 +1400,18 @@ describe('workers', () => {
     );
   });
 
-  it('spawns a curator with no worktree', async () => {
+  it('spawns a curator with no worktree and exposes the primary clone as read-only work/', async () => {
     const curator = await workers.spawnCurator(SYSTEM, h.projectId);
     expect(curator.worktreePath).toBeNull();
     expect(curator.spawnReason).toBe('knowledge curation');
     expect(existsSync(join(curator.homePath, 'AGENTS.md'))).toBe(true);
+    const work = join(curator.homePath, 'work');
+    expect(lstatSync(work).isSymbolicLink()).toBe(true);
+    expect(realpathSync(work)).toBe(realpathSync(clonePath));
+    expect(readFileSync(join(work, 'README.md'), 'utf8')).toContain('# api');
+    const brief = readFileSync(join(curator.homePath, 'brief.md'), 'utf8');
+    expect(brief).toContain('resolves to the project\'s primary clone');
+    expect(brief).toContain(`Its absolute path is \`${clonePath}\`.`);
   });
 
   it('spawns a curator with a real worktree and branch for an opted-in project (VS-358)', async () => {
@@ -1413,6 +1420,7 @@ describe('workers', () => {
     expect(curator.worktreePath).not.toBeNull();
     expect(curator.branch).not.toBeNull();
     expect(curator.spawnReason).toBe('knowledge curation');
+    expect(lstatSync(join(curator.homePath, 'work')).isSymbolicLink()).toBe(false);
   });
 
   it('ensureConductor is idempotent and renders the weaver home', async () => {

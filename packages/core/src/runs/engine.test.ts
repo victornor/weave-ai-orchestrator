@@ -1,5 +1,5 @@
 import { EventBus } from '../events.js';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -2367,6 +2367,7 @@ describe('run engine', () => {
     beforeEach(() => {
       h.services.tickets = createTicketsService(h.ctx, h.deps);
       h.services.projects = createProjectsService(h.ctx, h.deps);
+      h.services.knowledge = { probeSemantic: vi.fn(async () => ({ status: 'ready', reason: null, cacheDir: '/tmp/model-cache' })) } as never;
     });
     afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
 
@@ -2404,6 +2405,94 @@ describe('run engine', () => {
       const workerId = h.addWorker(ticketId, { runtimeId: 'fake', worktreePath: null, branch: null });
       return { ticketId, workerId };
     }
+
+    function homeOf(workerId: string): string {
+      return h.db.get<{ homePath: string }>('SELECT home_path AS homePath FROM agents WHERE id = ?', [workerId])!.homePath;
+    }
+
+    it('exposes the verified primary clone as work/ and records startup readiness', async () => {
+      const { clonePath } = await seedRemoteAndClone();
+      const probe = vi.fn(async () => ({ status: 'ready' as const, reason: null, cacheDir: '/tmp/model-cache' }));
+      h.services.knowledge = { probeSemantic: probe } as never;
+      const { ticketId, workerId } = seedCuration();
+      runtime.queue.push({ structured: { state: 'done', summary: 'curated', tickets: [], knowledge: { recorded: false, reason: 'test fixture' } } });
+      h.services.wake!.enqueue(workerId, { source: 'ticket_assigned', reason: 'curate' });
+      const run = await runOnce(workerId);
+
+      expect(run.status).toBe('succeeded');
+      const work = join(homeOf(workerId), 'work');
+      expect(lstatSync(work).isSymbolicLink()).toBe(true);
+      expect(realpathSync(work)).toBe(realpathSync(clonePath));
+      expect(probe).toHaveBeenCalledTimes(1);
+      const activity = h.db.get<{ detailsJson: string }>(
+        "SELECT details_json AS detailsJson FROM activity WHERE run_id = ? AND action = 'curation.readiness'", [run.id],
+      )!;
+      expect(JSON.parse(activity.detailsJson)).toMatchObject({ workPath: work, semanticStatus: 'ready' });
+      expect(h.services.tickets!.comments(ticketId).some((c) => c.body.includes('Semantic search was unavailable'))).toBe(false);
+    });
+
+    it('repairs a missing or wrong work/ alias before dispatching', async () => {
+      const { clonePath } = await seedRemoteAndClone();
+      const { workerId } = seedCuration();
+      const home = homeOf(workerId);
+      const other = mkdtempSync(join(tmpdir(), 'ac-vs1134-other-'));
+      dirs.push(other);
+      mkdirSync(home, { recursive: true });
+      symlinkSync(other, join(home, 'work'));
+      runtime.queue.push({ structured: { state: 'done', summary: 'curated', tickets: [], knowledge: { recorded: false, reason: 'test fixture' } } });
+      h.services.wake!.enqueue(workerId, { source: 'ticket_assigned', reason: 'curate' });
+      const run = await runOnce(workerId);
+
+      expect(run.status).toBe('succeeded');
+      expect(realpathSync(join(home, 'work'))).toBe(realpathSync(clonePath));
+      const activity = h.db.get<{ detailsJson: string }>(
+        "SELECT details_json AS detailsJson FROM activity WHERE run_id = ? AND action = 'curation.readiness'", [run.id],
+      )!;
+      expect(JSON.parse(activity.detailsJson)).toMatchObject({ workPathRepaired: true });
+    });
+
+    it('blocks the turn when the work/ path cannot be established', async () => {
+      await seedRemoteAndClone();
+      const { ticketId, workerId } = seedCuration();
+      const home = homeOf(workerId);
+      mkdirSync(home, { recursive: true });
+      writeFileSync(join(home, 'work'), 'not a symlink', 'utf8');
+      h.services.wake!.enqueue(workerId, { source: 'ticket_assigned', reason: 'curate' });
+      const run = await runOnce(workerId);
+
+      expect(run.status).toBe('failed');
+      expect(run.errorCode).toBe('curation_work_path');
+      expect(runtime.inputs).toHaveLength(0);
+      const ticket = h.services.tickets!.get(ticketId);
+      expect(ticket.status).toBe('blocked');
+      expect(ticket.unblock?.owner).toBe('weaver');
+      expect(ticket.unblock?.action).toContain('work/ path');
+    });
+
+    it('records an unavailable model probe on the ticket and still runs the turn', async () => {
+      await seedRemoteAndClone();
+      h.services.knowledge = {
+        probeSemantic: async () => ({
+          status: 'unavailable',
+          reason: 'Embedding model Xenova/bge-small-en-v1.5 cache access failed (EACCES). Check embedding-models write access and free space',
+          cacheDir: '/tmp/model-cache',
+        }),
+      } as never;
+      const { ticketId, workerId } = seedCuration();
+      runtime.queue.push({ structured: { state: 'done', summary: 'curated', tickets: [], knowledge: { recorded: false, reason: 'test fixture' } } });
+      h.services.wake!.enqueue(workerId, { source: 'ticket_assigned', reason: 'curate' });
+      const run = await runOnce(workerId);
+
+      expect(run.status).toBe('succeeded');
+      expect(runtime.inputs).toHaveLength(1);
+      const activity = h.db.get<{ detailsJson: string }>(
+        "SELECT details_json AS detailsJson FROM activity WHERE run_id = ? AND action = 'curation.readiness'", [run.id],
+      )!;
+      expect(JSON.parse(activity.detailsJson)).toMatchObject({ semanticStatus: 'unavailable' });
+      const warning = h.services.tickets!.comments(ticketId).find((c) => c.body.includes('Semantic search was unavailable when this curation turn started'));
+      expect(warning?.body).toContain('cache access failed (EACCES)');
+      expect(warning?.body).toContain('keyword-only');
+    });
 
     it('fetches and fast-forwards a behind (not diverged) clone, then runs the turn against the now-current tree', async () => {
       const { remoteDir, clonePath } = await seedRemoteAndClone();

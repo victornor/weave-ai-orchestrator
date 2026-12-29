@@ -7,6 +7,7 @@ import { employeeFilesInput, sendEmployeeFiles } from './employeeFiles.js';
 import { employeeAccess, visiblePluginTools, proposeTicket, employee, saveDuty, employeeActivity, operations, employeeAsset, watchTicket } from '@weave-ai/core';
 import { DutySpec } from '@weave-ai/shared';
 import { execFile } from 'node:child_process';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { z, type ZodTypeAny } from 'zod';
 import { zodToJsonSchema } from 'zod-to-json-schema';
@@ -1781,14 +1782,21 @@ export async function runTool(name: string, ctx: ToolCtx, rawInput: unknown): Pr
 
 async function worktreeStatus(ctx: ToolCtx): Promise<Record<string, unknown>> {
   const agent = svc(ctx).workers.get(ctx.claims.agentId);
+  const project = agent.projectId ? safe(() => svc(ctx).projects.get(agent.projectId!)) : null;
+  const ticket = agent.ticketId ? safe(() => svc(ctx).tickets.get(agent.ticketId!)) : null;
   const cwd = agent.worktreePath;
-  if (!cwd) return { hasWorktree: false, path: null, branch: null };
+  if (!cwd) {
+    // VS-1134: a no-worktree curation worker has the primary clone as its read-only `work/` path;
+    // report that instead of a null checkout so a status check never reads as a missing clone.
+    if (ticket?.originKind === 'curation' && project) {
+      return { hasWorktree: false, readOnly: true, path: project.clonePath, workPath: join(agent.homePath, 'work'), branch: null };
+    }
+    return { hasWorktree: false, path: null, branch: null };
+  }
   const git = async (...args: string[]): Promise<string> => {
     try { const { stdout } = await exec('git', args, { cwd, timeout: 15_000 }); return stdout.trim(); }
     catch { return ''; }
   };
-  const project = agent.projectId ? safe(() => svc(ctx).projects.get(agent.projectId!)) : null;
-  const ticket = agent.ticketId ? safe(() => svc(ctx).tickets.get(agent.ticketId!)) : null;
   const defaultBranch = project?.defaultBranch ?? 'main';
   // Ahead/behind compares against the ticket's effective landing branch (VS-119, `landingBranchOf`),
   // since that — not the project's raw default branch — is what the worktree was created from.

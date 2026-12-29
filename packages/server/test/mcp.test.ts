@@ -612,6 +612,23 @@ describe('agent REST mirror', () => {
     expect(harness.comments.at(-1)?.body).toBe('status update');
   });
 
+  it('reports a no-worktree curation worker\'s read-only work path from weave_worktree_status (VS-1134)', async () => {
+    const { client, h } = await connect();
+    h.tickets.get('tk_1')!.originKind = 'curation';
+    h.impls.workers!['get'] = () => ({
+      id: 'ag_1', kind: 'worker', projectId: 'proj1', ticketId: 'tk_1', worktreePath: null, branch: null, homePath: '/tmp/ac-home/ag_1',
+    });
+    h.impls.projects = h.impls.projects ?? {};
+    h.impls.projects['get'] = () => ({ id: 'proj1', slug: 'api', clonePath: '/tmp/ac-home/clone-api', defaultBranch: 'main' });
+    const res = await client.callTool({ name: 'weave_worktree_status', arguments: {} });
+    const payload = JSON.parse((res.content as Array<{ text: string }>)[0]!.text);
+    expect(payload.ok).toBe(true);
+    expect(payload.data).toMatchObject({
+      hasWorktree: false, readOnly: true, path: '/tmp/ac-home/clone-api', workPath: '/tmp/ac-home/ag_1/work', branch: null,
+    });
+    await client.close();
+  });
+
   it('lists the tools an agent may call', async () => {
     harness = makeHarness({ listener: 'loopback' });
     const app = createApp(harness.deps);

@@ -127,7 +127,7 @@ guidance — it is written for the weaver, and it applies to you the same way.
 
 export const WORKER_TMPL = `# {{worker.name}} — {{role.name}} for project \`{{project.id}}\`
 
-You are a worker spawned for exactly one ticket: **{{ticket.identifier}}**. This directory is your home and working directory for every turn; your worktree is \`work/\`.
+You are a worker spawned for exactly one ticket: **{{ticket.identifier}}**. This directory is your home and working directory for every turn; {{#if brief.noWorktree}}your read-only checkout is \`work/\` (the project's primary clone, for fact-checking only){{/if}}{{#unless brief.noWorktree}}your worktree is \`work/\`{{/unless}}.
 
 {{charter}}
 
@@ -166,7 +166,7 @@ export const BRIEF_TMPL = `## Brief
 {{/if}}{{#unless ticket.interactiveSession}}{{#if brief.planning}}**Planning.** {{brief.planning}}
 {{/if}}{{/unless}}{{#if planArtifact}}**Visual plan artifact required.** Before \`proposed\`, publish one with \`weave_ticket_artifact_put\` under the key \`plan\` (a diagram, comparison, sequence/dependency view or mock). It supports the written plan; the daemon refuses \`proposed\` without it.
 {{/if}}
-**Setup.** Your worktree is \`{{worktree.path}}\` on branch \`{{worktree.branch}}\`, created from \`{{project.landingBranch}}\`. Before anything else call \`weave_worktree_status\`; if the path or branch differs from this brief, stop and report \`blocked\`. {{#if worktree.hasAgentsFile}}Read \`work/AGENTS.md\` once.{{/if}}{{#unless worktree.hasAgentsFile}}This project has no \`work/AGENTS.md\` of its own.{{/unless}}
+{{#if brief.noWorktree}}**Setup.** This is a curation ticket with no worktree of its own. Your working directory is your home. \`work/\` resolves to the project's primary clone, read-only, for fact-checking only: never write to it, never commit, never push. Its absolute path is \`{{worktree.path}}\`. Do not call \`weave_worktree_status\`; load \`weave-ai-knowledge\` and follow the curation procedure.{{/if}}{{#unless brief.noWorktree}}**Setup.** Your worktree is \`{{worktree.path}}\` on branch \`{{worktree.branch}}\`, created from \`{{project.landingBranch}}\`. Before anything else call \`weave_worktree_status\`; if the path or branch differs from this brief, stop and report \`blocked\`. {{#if worktree.hasAgentsFile}}Read \`work/AGENTS.md\` once.{{/if}}{{#unless worktree.hasAgentsFile}}This project has no \`work/AGENTS.md\` of its own.{{/unless}}{{/unless}}
 
 **Rules.** Stay inside this project and this ticket. Deliver per \`{{project.deliveryMode}}\`. Never push to \`{{project.landingBranch}}\` directly and never merge unless the ticket is \`merging\`. Open your pull request against \`{{project.landingBranch}}\`; never open or retarget one at any other branch to satisfy verification, and never push or merge to a production branch — promotion is a human-gated daemon action, not yours.
 

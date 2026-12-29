@@ -9,7 +9,7 @@ Curation makes a file smaller and truer. It never makes it newer.
 ## Steps
 
 1. **Read the whole file.** `weave_knowledge_get(scope)`. Not a section, the whole thing — merges only become visible across sections.
-2. **Fact-check, for a project KB.** `work/` is the project's primary clone, read-only — verified current against the landing branch immediately before this turn started (VS-256); it is not something you need to freshen or double-check yourself. Verify every claim you can: commands still exist, paths still exist, the landmine is still a landmine. Do not write to `work/`, do not commit, do not push.
+2. **Fact-check, for a project KB.** `work/` in your home resolves to the project's primary clone, read-only — verified current against the landing branch immediately before this turn started (VS-256); it is not something you need to freshen or double-check yourself. Verify every claim you can: commands still exist, paths still exist, the landmine is still a landmine. Do not write to `work/`, do not commit, do not push.
 3. **Merge duplicates.** Two entries saying the same thing become one, keeping the earliest date and the clearest wording.
 4. **Promote learnings that became conventions.** A Learnings entry that three tickets have relied on is a Convention. Move it, restate it as a rule, drop the date narrative.
 5. **Remove what the repo now says.** Anything stated in `AGENTS.md`, the docs or the specs is redundant here. Replace it with a pointer, or delete it.

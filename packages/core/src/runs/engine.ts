@@ -20,6 +20,7 @@ import { createSessions, type SessionsService } from '../sessions/index.js';
 import { buildTurnPrompt, flattenWakes, type TurnPromptOptions } from '../prompts/index.js';
 import { ensureHomeCurrent } from '../workers/home.js';
 import { agentNeedsCheckout } from '../workers/index.js';
+import { ensureCurationWorkPath } from '../workers/curationWorkPath.js';
 import { recordUsage } from '../usage/index.js';
 import { git, resolveWorkerGitIdentity } from '../util/git.js';
 import { emitRunEvent, runState } from './active.js';
@@ -483,6 +484,81 @@ export async function executeRun(ctx: WorkspaceContext, deps: () => CoreServices
       });
       await afterTurnHooks(ctx, deps, agent, ticket);
       return finished;
+    }
+  }
+
+  // VS-1134: after the freshness gate verified the primary clone, establish the read-only `work/`
+  // alias for a no-worktree curator and probe the embedding model through the guarded loader so a
+  // broken cache/download is surfaced before the turn. A work-path failure blocks the turn; a model
+  // failure leaves keyword search available and is recorded on the ticket.
+  if (ticket?.originKind === 'curation' && project) {
+    let workPath = agent.worktreePath ?? null;
+    let aliasCreated = false;
+    let aliasRepaired = false;
+    let workPathError: string | null = null;
+    if (!agent.worktreePath) {
+      try {
+        const alias = ensureCurationWorkPath(agent.homePath, project.clonePath);
+        workPath = alias.linkPath;
+        aliasCreated = alias.created;
+        aliasRepaired = alias.repaired;
+      } catch (e) {
+        workPathError = e instanceof Error ? e.message : String(e);
+      }
+    }
+    if (workPathError) {
+      ctx.events.emit('run.started', 'run', runId, { agentId: agent.id, ticketId: agent.ticketId, turnEpoch: run.turnEpoch });
+      record('run.started', { agentId: agent.id, turnEpoch: run.turnEpoch, wakeups: run.wakeupIds ?? [] }, 'system');
+      record('error', { message: workPathError, code: 'curation_work_path' }, 'system', 'error');
+      try {
+        await deps().tickets.transition({ kind: 'system', id: null }, ticket.id, {
+          to: 'blocked',
+          unblock: {
+            owner: 'weaver',
+            action: `curation for ${project.slug} could not establish its read-only work/ path — ${workPathError}. Repair the primary clone or worker home, then retry curation.`,
+          },
+        });
+      } catch (e) {
+        log.warn({ err: String(e) }, 'could not transition curation ticket to blocked after a work path failure');
+      }
+      const finished = finalize(ctx, deps, sessions, {
+        run, agent, role, project, ticket, wakes, result: null,
+        failure: { code: 'curation_work_path', family: 'tooling', message: workPathError },
+        report: null, durationMs: Math.round(performance.now() - started), sessionId: null,
+        cancelled: null, record,
+      });
+      await afterTurnHooks(ctx, deps, agent, ticket);
+      return finished;
+    }
+    let semantic: { status: string; reason: string | null; cacheDir?: string };
+    try {
+      semantic = await deps().knowledge.probeSemantic();
+    } catch (e) {
+      semantic = { status: 'unavailable', reason: `embedding model probe failed: ${e instanceof Error ? e.message : String(e)}` };
+    }
+    try {
+      recordActivity(
+        ctx.db, ctx.workspaceId, { kind: 'system', id: null, runId }, 'curation.readiness', 'ticket', ticket.id,
+        { workPath, workPathCreated: aliasCreated, workPathRepaired: aliasRepaired, semanticStatus: semantic.status, semanticReason: semantic.reason },
+        ticket.id, project.id,
+      );
+    } catch (e) {
+      log.warn({ err: String(e) }, 'could not record curation readiness');
+    }
+    if (semantic.status === 'ready') {
+      log.info({ ticket: ticket.identifier, workPath, semantic: semantic.status, cacheDir: semantic.cacheDir ?? null }, 'curation startup readiness: model ready');
+    } else {
+      const reason = semantic.reason ?? 'semantic search did not initialise';
+      log.warn({ ticket: ticket.identifier, workPath, semantic: semantic.status, reason }, 'curation startup readiness: semantic search unavailable; keyword search remains available');
+      try {
+        deps().tickets.comment(
+          { kind: 'system', id: null, runId }, ticket.id,
+          `Semantic search was unavailable when this curation turn started: ${reason}. Keyword search remains available, so this pass will be keyword-only unless the model loads later.`,
+          'status', 'trusted',
+        );
+      } catch (e) {
+        log.warn({ err: String(e) }, 'could not comment curation readiness failure on ticket');
+      }
     }
   }
 

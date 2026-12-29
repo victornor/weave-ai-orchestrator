@@ -303,6 +303,50 @@ describe('knowledge embeddings (VS-493)', () => {
       expect(calls).toBe(1);
     });
 
+    it('probes the model load without embedding or writing knowledge, respecting the retry cooldown', async () => {
+      let clock = 0;
+      let loads = 0;
+      let embeds = 0;
+      const spy: Embedder = { dim: DIM, model: 'spy', async embed(texts) { embeds += 1; return texts.map(vectorOf); } };
+      const index = createEmbeddingIndex(h.ctx, {
+        loadExtension: udfLoad,
+        nowMs: () => clock,
+        retryBaseMs: 1_000,
+        loadEmbedder: async () => {
+          loads += 1;
+          if (loads === 1) throw Object.assign(new Error('https://host/?token=secret'), { code: 'EACCES' });
+          return spy;
+        },
+      });
+      knowledge.note(WORKER, 'project', 'Learnings', 'Quartz deployment runs nightly.', h.projectId);
+      const count = (): number => h.db.get<{ n: number }>('SELECT COUNT(*) n FROM knowledge_embeddings')!.n;
+      const before = count();
+      const failed = await index.probe();
+      expect(failed.status).toBe('unavailable');
+      expect(failed.reason).toContain('cache access failed (EACCES)');
+      expect(failed.reason).not.toContain('secret');
+      expect(failed.cacheDir).toBe(join(h.ctx.daemonConfigDir, 'embedding-models'));
+      expect(loads).toBe(1);
+      expect(embeds).toBe(0);
+      expect(count()).toBe(before);
+
+      clock = 500;
+      expect((await index.probe()).status).toBe('unavailable');
+      expect(loads).toBe(1);
+
+      clock = 1_000;
+      expect(await index.probe()).toEqual({ status: 'ready', reason: null, cacheDir: join(h.ctx.daemonConfigDir, 'embedding-models') });
+      expect(loads).toBe(2);
+      expect(embeds).toBe(0);
+      expect(count()).toBe(before);
+    });
+
+    it('exposes the guarded probe through the knowledge service', async () => {
+      const result = await knowledge.probeSemantic();
+      expect(result).toEqual({ status: 'ready', reason: null, cacheDir: join(h.ctx.daemonConfigDir, 'embedding-models') });
+      expect(knowledge.semanticStatus()).toEqual({ status: 'ready', reason: null });
+    });
+
     it('never touches the embedder on the turn/boot path', () => {
       let calls = 0;
       const spy: Embedder = { dim: DIM, model: 'spy', async embed(texts) { calls += 1; return texts.map(vectorOf); } };

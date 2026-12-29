@@ -11,6 +11,7 @@ import type { Actor, CoreServices, HandoverEndResult, HandoverStartResult, Recla
 import { recordActivity } from '../events.js';
 import { recordHumanInputEvent, runState } from '../runs/active.js';
 import { renderHome } from './home.js';
+import { ensureCurationWorkPath } from './curationWorkPath.js';
 import { renderBrief, withDictatedNotice } from '../prompts/index.js';
 import { tx } from '../tickets/tx.js';
 import { createSessions } from '../sessions/index.js';
@@ -321,6 +322,8 @@ export function createWorkersService(ctx: WorkspaceContext, deps: () => CoreServ
       mkdirSync(home, { recursive: true });
       if (!opts.noWorktree) {
         ({ worktreeRowId } = await provisionTicketWorktree(id, home, project, ticket, branch));
+      } else if (ticket.originKind === 'curation') {
+        ensureCurationWorkPath(home, project.clonePath);
       }
 
       // Bind the ticket to this worker (TicketsService has no setter for worker_id).

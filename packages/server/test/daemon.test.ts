@@ -82,6 +82,10 @@ describe('startDaemon', () => {
       // ONNX rejects the sentinel. The real loader must have persisted it before that point.
       const knowledge = daemon.workspaces.get('model')!.services.knowledge;
       await expect(knowledge.semanticSearch('backup', null, 1)).rejects.toMatchObject({ code: 'unavailable' });
+      // VS-1134: the curation startup probe reports the same guarded status and configured cache.
+      expect(await knowledge.probeSemantic()).toEqual({
+        status: 'unavailable', reason: knowledge.semanticStatus().reason, cacheDir: join(configDir, 'embedding-models'),
+      });
       const path = join(configDir, 'embedding-models', 'Xenova', 'bge-small-en-v1.5', 'onnx', 'model_quantized.onnx');
       expect(readFileSync(path, 'utf8')).toBe(weights);
     } finally {

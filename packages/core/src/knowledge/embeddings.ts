@@ -39,6 +39,8 @@ export interface Embedder {
 
 /** VS-892: the index's state, readable without triggering a load. */
 export interface EmbeddingStatus { status: SemanticSearchStatus; reason: string | null }
+/** VS-1134: a curation startup probe's result, including the configured cache location for the operator log. */
+export interface EmbeddingProbeStatus extends EmbeddingStatus { cacheDir: string }
 
 export interface SemanticHit {
   ref: string; scope: KnowledgeScope; projectId: string | null; title: string;
@@ -54,6 +56,8 @@ export interface EmbeddingIndex {
   reason(): string | null;
   /** VS-892: `ready` / `unavailable` / `not_loaded`, plus the last failure reason. Never loads. */
   status(): EmbeddingStatus;
+  /** VS-1134: load or verify the model through the guarded single-flight path without embedding or writing anything. */
+  probe(): Promise<EmbeddingProbeStatus>;
   search(query: string, opts: { projectId: string | null; limit: number }): Promise<SemanticHit[]>;
   backfill(projectId: string | null): Promise<EmbeddingBackfillReport>;
 }
@@ -310,6 +314,11 @@ export function createEmbeddingIndex(ctx: WorkspaceContext, opts: EmbeddingIndex
     available: () => ready !== null,
     reason: () => extensionFailure ?? modelFailure,
     status,
+
+    async probe() {
+      const embed = await ensure();
+      return { ...(embed ? { status: 'ready' as const, reason: null } : status()), cacheDir };
+    },
 
     async search(query, o) {
       const embed = requireReady(await ensure());

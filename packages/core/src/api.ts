@@ -702,6 +702,8 @@ export interface KnowledgeService {
   backfillEmbeddings(projectId?: string | null): Promise<EmbeddingBackfillReport>;
   /** VS-892: whether semantic search can answer here, readable without loading the model. */
   semanticStatus(): EmbeddingStatus;
+  /** VS-1134: probe the guarded embedder load (and extension) without embedding or writing knowledge. */
+  probeSemantic(): Promise<EmbeddingProbeStatus>;
   reindex(): void;
   /** Recompute every row's stored token count from the file on disk, without reindex's revisions/links. */
   recountSizes(): void;
@@ -728,8 +730,8 @@ export interface KnowledgeService {
   duplicates(filter?: { scope?: S.KnowledgeScope; projectId?: string | null }): KnowledgeDuplicateReport;
 }
 /** VS-493: one semantic-search hit (a chunk) and the idempotent backfill report. */
-import type { SemanticHit as SemanticSearchHit, EmbeddingBackfillReport, EmbeddingStatus } from './knowledge/embeddings.js';
-export type { SemanticHit as SemanticSearchHit, EmbeddingBackfillReport, EmbeddingStatus } from './knowledge/embeddings.js';
+import type { SemanticHit as SemanticSearchHit, EmbeddingBackfillReport, EmbeddingStatus, EmbeddingProbeStatus } from './knowledge/embeddings.js';
+export type { SemanticHit as SemanticSearchHit, EmbeddingBackfillReport, EmbeddingStatus, EmbeddingProbeStatus } from './knowledge/embeddings.js';
 export interface KnowledgeDuplicateEntry {
   path: string; scope: S.KnowledgeScope; projectId: string | null; slug: string | null;
   section: string; text: string; line: string;

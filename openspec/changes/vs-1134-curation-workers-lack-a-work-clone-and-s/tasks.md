@@ -22,4 +22,4 @@
 - [x] 4.2 Rendering tests for the no-worktree curation worker instructions and brief (no `weave_worktree_status` instruction, read-only `work/` contract, absolute path present).
 - [x] 4.3 Engine tests for curation startup readiness: alias repaired before dispatch, work-path failure blocks with no runtime, model probe ready and failure behavior, probe failure still runs the turn with keyword fallback recorded on the ticket.
 - [x] 4.4 Embedding probe unit tests: loads once, respects cooldown, returns safe reasons without secrets, embeds/writes nothing; extend the packaged daemon listener regression to the curation startup probe path and record any live-only verification as unverified.
-- [ ] 4.5 Run `pnpm lint`, `pnpm typecheck`, and the capped core/server and UI test suites sequentially, paste both suite blocks in the report, update docs/PLAN where needed, link both incidents on the ticket/PR, and deliver.
+- [x] 4.5 Run `pnpm lint`, `pnpm typecheck`, and the capped core/server and UI test suites sequentially, paste both suite blocks in the report, update docs/PLAN where needed, link both incidents on the ticket/PR, and deliver.

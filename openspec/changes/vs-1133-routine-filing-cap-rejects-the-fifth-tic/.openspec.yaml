@@ -1,0 +1,3 @@
+schema: spec-driven
+created: 2026-12-29
+goal: Routine filing cap rejects the fifth ticket despite maxTicketsPerFire 8

@@ -289,6 +289,87 @@ describe('tickets', () => {
     expect(() => tickets.setBlockers(HUMAN, a.id, [b.id])).toThrow(/cycle/);
   });
 
+  describe('blocker reference resolution (VS-1132)', () => {
+    const otherProjectTicket = () => {
+      const projectId = newId();
+      const now = nowIso();
+      h.db.insert('projects', {
+        id: projectId, workspaceId: h.workspaceId, slug: 'blockers-other', name: 'Blockers Other', gitUrl: 'git@example.com:acme/blockers-other.git',
+        defaultBranch: 'main', clonePath: join(h.root, 'blockers-other'), maxWorkers: 4, worktreeProvider: 'git',
+        openspecEnabled: 1, policiesJson: {}, status: 'ready', createdAt: now, updatedAt: now,
+      });
+      return tickets.create(HUMAN, { kind: 'task', title: 'Other project ticket', projectId, assigneeRoleId: null });
+    };
+
+    it('stores canonical blocker IDs on create for identifiers, internal IDs and aliases', () => {
+      const first = make({ title: 'First blocker' });
+      const second = make({ title: 'Second blocker' });
+      const created = make({ title: 'Child', blockedBy: [first.identifier.toLowerCase(), second.id, first.id] });
+      expect(created.status).toBe('blocked');
+      expect(tickets.blockers(created.id).map((b) => b.id).sort()).toEqual([first.id, second.id].sort());
+    });
+
+    it('rejects unknown and other-workspace blockers on create without creating a ticket', () => {
+      const valid = make({ title: 'Valid blocker' });
+      const foreign = make({ title: 'Foreign blocker' });
+      const foreignWorkspace = newId();
+      const now = nowIso();
+      h.db.insert('workspaces', {
+        id: foreignWorkspace, slug: 'foreign-create', name: 'Foreign', ticketPrefix: 'EXT',
+        ticketCounter: 1, status: 'active', rootPath: '/foreign', settingsJson: {}, createdAt: now, updatedAt: now,
+      });
+      h.db.run('UPDATE tickets SET workspace_id = ?, identifier = ?, project_id = NULL WHERE id = ?', [foreignWorkspace, 'EXT-9', foreign.id]);
+      const before = tickets.list({}).total;
+      for (const reference of ['UNKNOWN-1', 'EXT-9', foreign.id]) {
+        expect(() => make({ title: 'Bad child', blockedBy: [valid.identifier, reference] }))
+          .toThrow(new RegExp(`blocker.*${reference.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+        expect(tickets.list({}).total).toBe(before);
+      }
+    });
+
+    it('rejects cross-project blockers on create by identifier and internal ID without creating a ticket', () => {
+      const valid = make({ title: 'Valid blocker' });
+      const other = otherProjectTicket();
+      const before = tickets.list({}).total;
+      for (const reference of [other.identifier, other.id]) {
+        expect(() => make({ title: 'Bad child', blockedBy: [valid.identifier, reference] }))
+          .toThrow(expect.objectContaining({ code: 'validation', message: expect.stringContaining(reference) }));
+        expect(tickets.list({}).total).toBe(before);
+      }
+    });
+
+    it('rejects cross-project blockers on transition and preserves status and blockers', async () => {
+      const existing = make({ title: 'Existing blocker' });
+      const valid = make({ title: 'Valid blocker' });
+      const t = make({ blockedBy: [existing.id] });
+      h.db.update('tickets', t.id, { status: 'todo' });
+      const other = otherProjectTicket();
+      for (const reference of [other.identifier, other.id]) {
+        await expect(tickets.transition(AGENT, t.id, {
+          to: 'blocked', blockedBy: [valid.identifier, reference],
+        })).rejects.toMatchObject({ code: 'validation', message: expect.stringContaining(reference) });
+        expect(tickets.get(t.id).status).toBe('todo');
+        expect(tickets.blockers(t.id).map((b) => b.id)).toEqual([existing.id]);
+      }
+    });
+
+    it('resolves identifiers in setBlockers and rejects cross-project blockers preserving dependencies', () => {
+      const first = make({ title: 'First blocker' });
+      const second = make({ title: 'Second blocker' });
+      const t = make();
+      const updated = tickets.setBlockers(HUMAN, t.id, [first.identifier.toLowerCase(), second.id, first.id]);
+      expect(updated.status).toBe('blocked');
+      expect(tickets.blockers(t.id).map((b) => b.id).sort()).toEqual([first.id, second.id].sort());
+
+      const other = otherProjectTicket();
+      for (const reference of [other.identifier, other.id]) {
+        expect(() => tickets.setBlockers(HUMAN, t.id, [reference]))
+          .toThrow(expect.objectContaining({ code: 'validation', message: expect.stringContaining(reference) }));
+        expect(tickets.blockers(t.id).map((b) => b.id).sort()).toEqual([first.id, second.id].sort());
+      }
+    });
+  });
+
   describe('project derivation from the assignee role (VS-668)', () => {
     const otherProject = (): { projectId: string; roleId: string } => {
       const projectId = newId();

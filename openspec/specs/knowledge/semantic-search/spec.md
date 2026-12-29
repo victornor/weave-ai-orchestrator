@@ -9,7 +9,7 @@ An opt-in, agent-invoked semantic fallback over the knowledge base: a local embe
 
 `weave_knowledge_semantic_search(query, limit?)` SHALL be registered as an agent tool and SHALL return ranked knowledge hits, each naming the file it came from, its scope and project, its section where it belongs to one, a text excerpt, and a similarity score. Keyword search SHALL remain available and unchanged.
 
-The capability SHALL NOT participate in the per-turn injection path: the inline knowledge slice and the bootstrap digest SHALL contain exactly what they contain without this capability, and a turn that does not call the tool SHALL perform no embedding work.
+The capability SHALL NOT participate in the per-turn injection path: the inline knowledge slice and the bootstrap digest SHALL contain exactly what they contain without this capability, and a turn that does not call the tool SHALL perform no embedding work. The one exception is a curation-originated ticket's startup readiness check, which SHALL probe the embedding model load before the curation turn starts so a broken cache, dependency or download is surfaced up front; the probe SHALL embed nothing and write no knowledge, and no other turn or daemon start-up loads the model.
 
 #### Scenario: Calling the tool returns ranked hits
 
@@ -18,8 +18,14 @@ The capability SHALL NOT participate in the per-turn injection path: the inline 
 
 #### Scenario: A turn that does not call it is unchanged
 
-- **WHEN** a turn's prompt and bootstrap digest are built with the capability present but the tool uncalled
+- **WHEN** an ordinary turn's prompt and bootstrap digest are built with the capability present but the tool uncalled
 - **THEN** both are identical to the same turn without the capability, and no model is loaded and no embedding is computed
+
+#### Scenario: A curation turn probes the model at startup without embedding
+
+- **WHEN** a curation-originated ticket's turn reaches its startup readiness check
+- **THEN** the embedding model load is probed once and its status is recorded
+- **AND** no knowledge chunk is embedded, written or changed by the probe
 
 ### Requirement: Semantic search is scoped exactly as keyword search
 
@@ -75,7 +81,7 @@ Embeddings SHALL be keyed on a hash of the exact content embedded. Re-running th
 
 ### Requirement: The daemon degrades to keyword search when the model or extension cannot load
 
-The model and the SQLite extension SHALL be loaded lazily, guarded. A load failure SHALL NOT prevent the daemon from starting and SHALL NOT disable keyword search; it SHALL be logged with a clear reason, and a semantic search SHALL fail with an error whose message names `weave_knowledge_search` as the way to search instead. Neither the model nor the extension SHALL be touched by daemon start-up or by a turn that does not call the tool.
+The model and the SQLite extension SHALL be loaded lazily, guarded. A load failure SHALL NOT prevent the daemon from starting and SHALL NOT disable keyword search; it SHALL be logged with a clear reason, and a semantic search SHALL fail with an error whose message names `weave_knowledge_search` as the way to search instead. Except for the curation-turn startup readiness probe, neither the model nor the extension SHALL be touched by daemon start-up or by a turn that does not call the tool.
 
 A failure to load the embedding model SHALL NOT be treated as permanent: the next semantic search after a bounded cooldown SHALL retry the load, so a transient download or copy failure heals without a daemon restart. Attempts SHALL back off, never retry on every call, and a successful recovery SHALL be logged. A failure to load the SQLite extension MAY stay latched until restart, because a native module that is absent cannot appear at runtime.
 
@@ -86,7 +92,7 @@ A failure to load the embedding model SHALL NOT be treated as permanent: the nex
 
 #### Scenario: A retry does not happen on every call
 
-- **WHEN** a semantic search fails to load the model and another semantic search is made before the cooldown has elapsed
+- **WHEN** a semantic search or curation startup probe fails to load the model and another call is made before the cooldown has elapsed
 - **THEN** the second call returns the same failure without attempting the load again or downloading anything
 
 #### Scenario: The model cannot be loaded
@@ -101,8 +107,13 @@ A failure to load the embedding model SHALL NOT be treated as permanent: the nex
 
 #### Scenario: A daemon that never calls the tool never loads either
 
-- **WHEN** the daemon starts and a turn does not call the tool
+- **WHEN** the daemon starts and an ordinary turn does not call the tool
 - **THEN** neither the model nor the extension is loaded
+
+#### Scenario: A curation startup probe failure leaves keyword search working
+
+- **WHEN** a curation turn's startup readiness check probes the embedding model and it fails to load
+- **THEN** the curation turn still runs, keyword search returns its hits with an unavailable semantic status, and the failure reason is logged and recorded on the ticket
 
 ### Requirement: Keyword search shows whether semantic search is available
 

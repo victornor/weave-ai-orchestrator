@@ -14,4 +14,4 @@
 
 - [x] 3.1 Add core tests for required text, required `single_choice`, secret input refusal, explicit-mode provenance/wake/record-when-remembered, default pending retention, relayMode misuse and actionable refusal messages.
 - [x] 3.2 Add server/MCP tests exercising the tool path for explicit prose answer, pending hint, supplied-input refusal and structured-card required input behavior.
-- [ ] 3.3 Run targeted tests, typecheck/lint, and the full core/server and UI test suites; report both suite blocks verbatim.
+- [x] 3.3 Run targeted tests, typecheck/lint, and the full core/server and UI test suites; report both suite blocks verbatim.

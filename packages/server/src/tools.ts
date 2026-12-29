@@ -298,12 +298,23 @@ function attachmentsForWake(ctx: ToolCtx, w: Wakeup, images: McpImageBlock[]): u
   return out;
 }
 
-function originThreadId(ctx: ToolCtx): string | null {
-  for (const w of bundledWakes(ctx)) {
-    const tid = (w.payload as { threadId?: unknown } | null)?.threadId;
-    if (typeof tid === 'string') return tid;
+function sameShaPrefix(a: string, b: string): boolean {
+  const x = a.trim().toLowerCase();
+  const y = b.trim().toLowerCase();
+  if (x.length < 7 || y.length < 7) return x === y;
+  return x === y || x.startsWith(y) || y.startsWith(x);
+}
+
+/** VS-1135: candidate origin threads, human-message wakes first, then every other bundled wake. */
+function originThreadIds(ctx: ToolCtx): string[] {
+  const flat = flattenWakes(bundledWakes(ctx));
+  const ordered = [...flat.filter((w) => w.source === 'human_message'), ...flat.filter((w) => w.source !== 'human_message')];
+  const ids: string[] = [];
+  for (const w of ordered) {
+    const tid = w.payload.threadId;
+    if (typeof tid === 'string' && tid) ids.push(tid);
   }
-  return null;
+  return ids;
 }
 
 /**
@@ -1151,11 +1162,13 @@ export const TOOLS: ToolDef[] = [
   {
     name: 'weave_decision_get', scope: 'weaver',
     input: z.object({ id: z.string().min(1) }),
-    description: 'Read a worker decision you own by ID, including its full question, current status, options and input keys. The same form is included on the decision wake in weave_inbox. Use this lookup when a reply arrives on a later turn.',
+    description: 'Read a decision in this workspace by ID. A worker ask you own returns the same form included on the decision wake in weave_inbox. A human-owned decision (such as a merge approval) returns a read-only state view with its recorded review status, note, reviewed head, answer state and merge binding — useful to verify what was recorded; it confers no authority to answer the card and never exposes secret values or secret registration names.',
     handler: (ctx, i) => {
       const form = svc(ctx).decisions.workerQuestionForm(ctx.claims.agentId, i.id);
-      if (!form) throw new OcError('not_found', `worker decision ${i.id} not found`);
-      return form;
+      if (form) return form;
+      const state = svc(ctx).decisions.decisionState(ctx.claims.agentId, i.id);
+      if (!state) throw new OcError('not_found', `decision ${i.id} not found`);
+      return state;
     },
   },
   {
@@ -1193,17 +1206,27 @@ export const TOOLS: ToolDef[] = [
       note: z.string().min(1),
       waitingOn: z.string().max(WEAVER_REVIEW_WAITING_ON_MAX).nullish(),
     }),
-    description: 'Mark that you have reviewed a plan, merge or action approval. Both marks need a note shown on the card: concerns = what you object to; looked = the one or two sentences you would otherwise write in chat about why the work is clean. Optionally set waitingOn (≤120 chars) to say what the card is still waiting for — e.g. "waiting for runner CI on 414b329d" — so a card you have reviewed is not mistaken for one nobody looked at; a later mark replaces it and it clears when the merge head moves. A concerns mark holds approval until a new plan revision (for a plan) or a new commit (for a merge) lands, so use it only when the work must change before approval — notes to apply while building go in a looked note. Do not mark at turn start or in a batch. A clean mark says the review found nothing to object to — it is not an endorsement and never your approval. Never use this to answer those decisions. On a merge approval the head you are reviewing is recorded, so a later push to the same card wakes you.',
+    description: 'Mark that you have reviewed a plan, merge or action approval. Both marks need a note shown on the card: concerns = what you object to; looked = the one or two sentences you would otherwise write in chat about why the work is clean. Optionally set waitingOn (≤120 chars) to say what the card is still waiting for — e.g. "waiting for runner CI on 414b329d" — so a card you have reviewed is not mistaken for one nobody looked at; a later mark replaces it and it clears when the merge head moves. A concerns mark holds approval until a new plan revision (for a plan) or a new commit (for a merge) lands, so use it only when the work must change before approval — notes to apply while building go in a looked note. Do not mark at turn start or in a batch. A clean mark says the review found nothing to object to — it is not an endorsement and never your approval. Never use this to answer those decisions. On a merge approval the live head the card will land is resolved and recorded; if the card context and stored merge binding still named an older head they are refreshed to it, and the response reports the recorded head plus whether the binding was refreshed. A later push to the same card wakes you.',
     handler: async (ctx, i) => {
       // VS-365: record the head this review is made against, so a commit pushed afterwards can
       // wake the weaver without a comment. VS-474: for a merge card that is the head the card will
       // actually land — the archive pull request for an archive-backfill card, otherwise the ticket's
       // own pull request — so the daemon's grant can require it was reviewed.
       const d = svc(ctx).decisions.get(i.decisionId);
+      const previousHead = d.kind === 'merge_approval' && d.target && typeof d.target === 'object'
+        ? (() => {
+            const binding = (d.target as Record<string, unknown>)['mergeBinding'];
+            return binding && typeof binding === 'object' && typeof (binding as Record<string, unknown>)['sha'] === 'string'
+              ? String((binding as Record<string, unknown>)['sha']) : null;
+          })()
+        : null;
       const reviewedHead = d.kind === 'promotion_approval'
         ? await svc(ctx).promotion.currentHead(d)
         : d.kind === 'merge_approval' && d.ticketId ? await svc(ctx).tickets.approvalDeliveryHead(d) : null;
-      return svc(ctx).decisions.review(ctx.actor, i.decisionId, { status: i.status, note: i.note, waitingOn: i.waitingOn ?? null, reviewedHead });
+      const marked = await svc(ctx).decisions.review(ctx.actor, i.decisionId, { status: i.status, note: i.note, waitingOn: i.waitingOn ?? null, reviewedHead });
+      const refreshed = d.kind === 'merge_approval' && d.status === 'open' && reviewedHead != null && previousHead != null
+        && !sameShaPrefix(previousHead, reviewedHead);
+      return { ...marked, reviewBinding: d.kind === 'merge_approval' ? { reviewedHead: reviewedHead ?? null, previousHead, refreshed } : null };
     },
   },
   {
@@ -1248,9 +1271,9 @@ export const TOOLS: ToolDef[] = [
       'A single logical reply goes in one call, including long markdown with fences or tables; do not split across several sends. ' +
       'Titled links go in body as `[label](https://url)` and render as compact buttons in chat. ' +
       'replyToMessageId marks this message as answering one specific earlier human message, shown in the chat as a compact quote. Omit it to default to the human messages that woke this turn — every one no earlier reply in the turn has already answered, so several messages that arrived batched are all linked (the quote shows the newest, with a "+N more" marker). Pass null explicitly to send with no target regardless (use this for anything unrelated to what woke the turn, e.g. relaying a landed ticket in the same turn as answering a question). An id naming no message of the thread, or one from another thread, is rejected. ' +
-      `attachments (up to ${ATTACHMENT_MAX_PER_MESSAGE}) hand the human a real file: { path } attaches one file as itself; { paths, zipName? } bundles several into one named zip (a sensible default name is used if you omit one). A path must resolve inside the workspace's knowledge/ tree, a project's clone, or a worker's own worktree — never a .git directory inside one, and never anything else, including the workspace's own state directory. A path outside that allowlist, or exceeding its size cap, fails the whole call before anything is sent; the error names the specific path.`,
+      `attachments (up to ${ATTACHMENT_MAX_PER_MESSAGE}) hand the human a real file: { path } attaches one file as itself; { paths, zipName? } bundles several into one named zip (a sensible default name is used if you omit one). A path must resolve inside the workspace's knowledge/ tree, a project's clone, or a worker's own worktree — never a .git directory inside one, and never anything else, including the workspace's own state directory. A path outside that allowlist, or exceeding its size cap, fails the whole call before anything is sent; the error names the specific path. ` +
+      'Omit threadId on an ordinary reply or a system-wake summary: it resolves the originating human-visible thread named by the turn\'s wakes, or the workspace primary human thread when none is named (creating one if needed), and returns the stored messageId, threadId, deliveryStatus and source. Pass an explicit threadId only to target a specific thread; pass replyToMessageId: null for an unrelated relay.',
     handler: async (ctx, i) => {
-      const threadId = i.threadId ?? originThreadId(ctx);
       // Omitted: link to the turn's waking human messages (VS-449). Explicit null or an id is passed
       // through unchanged, so a relay stays unlinked and an explicit target stays exactly as given.
       const replyTarget = i.replyToMessageId === undefined
@@ -1259,9 +1282,13 @@ export const TOOLS: ToolDef[] = [
       const attachments = i.attachments?.length
         ? resolveOutboundAttachments(ctx.ws.ctx, i.attachments as OutboundAttachmentInput[])
         : undefined;
-      if (threadId) return svc(ctx).threads.outbound(ctx.actor, threadId, i.body, { runId: ctx.claims.runId, ...replyTarget, attachments });
-      await svc(ctx).threads.notifyHuman(ctx.actor, { text: i.body, attachments });
-      return { delivered: 'primary-thread' };
+      if (i.threadId !== undefined) {
+        const msg = await svc(ctx).threads.outbound(ctx.actor, i.threadId, i.body, { runId: ctx.claims.runId, ...replyTarget, attachments });
+        return { ...msg, messageId: msg.id };
+      }
+      const target = svc(ctx).threads.resolveHumanSendTarget(ctx.claims.agentId, originThreadIds(ctx));
+      const msg = await svc(ctx).threads.outbound(ctx.actor, target.thread.id, i.body, { runId: ctx.claims.runId, ...replyTarget, attachments });
+      return { ...msg, messageId: msg.id, source: target.source };
     },
   },
   {

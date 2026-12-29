@@ -241,6 +241,7 @@ export interface DecisionCreateInput { ticketId?: string | null; projectId?: str
   attachToTerminal?: boolean }
 export interface DecisionsService {
   workerQuestionForm(agentId: string, id: string): (Pick<S.Decision, 'id' | 'ticketId' | 'kind' | 'status' | 'title' | 'context' | 'options' | 'allowFreeText' | 'recommendation'> & { inputs: Array<Omit<S.DecisionInput, 'secretName' | 'placeholder' | 'default'>> }) | null;
+  decisionState(agentId: string, id: string): Record<string, unknown> | null;
   create(actor: Actor, input: DecisionCreateInput): S.Decision;
   get(id: string): S.Decision;
   list(filter?: { status?: S.DecisionStatus[]; owner?: S.DecisionOwner; ticketId?: string; limit?: number }): S.Decision[];
@@ -927,6 +928,8 @@ export interface ThreadsService {
   /** A bounded window of messages centered on `messageId` (itself included), oldest-first — for jumping to a message outside the currently loaded page without a new pagination direction on `messages()`. `not_found` if the message does not exist in this thread (VS-320). */
   around(threadId: string, messageId: string, opts?: { before?: number; after?: number }): S.ThreadMessage[];
   primaryThread(): S.ChannelThread | null;
+  /** VS-1135: resolve the human-visible thread a weaver send without `threadId` should use — first a valid weaver-owned candidate, otherwise the primary human thread (created when absent). */
+  resolveHumanSendTarget(agentId: string, candidateThreadIds: string[]): { thread: S.ChannelThread; source: 'wake' | 'primary' };
   notifyHuman(actor: Actor, message: { text: string; parts?: unknown[]; attachments?: Array<{ filename: string; mediaType: string; bytes: Buffer }> }): Promise<S.ThreadMessage>;   // primary thread + web
 }
 

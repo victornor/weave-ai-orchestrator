@@ -826,13 +826,24 @@ for the original checkout, PR, decision, wake or knowledge revision. Never
 infer rollback from missing logs. If a write may still complete or cannot be
 verified, report the unknown outcome without resubmitting.
 
-The built-in Weave HTTP client retries a single `weave_ticket_comments` or
-`weave_ticket_document_get` call to its reserved run server once on a socket
-loss (reset, broken pipe or Undici socket error). Both attempts share the
+The built-in Weave HTTP client presents every reserved-server tool outcome to
+the model as the documented `{ ok, ... }` JSON envelope. A transport, timeout,
+HTTP/protocol or non-envelope response is normalized client-side into a
+structured `{ ok: false, error: { code, message, retryable } }` result instead
+of a raw plain-text `Error:` string; mutations are non-retryable and say to
+check for effects before retrying.
+
+It also retries a single verified read-only call to its reserved run server once
+on a socket loss (reset, broken pipe or Undici socket error): `weave_briefing`,
+`weave_run_inspect`, `weave_run_list`, `weave_ticket_get`, `weave_ticket_list`,
+`weave_ticket_comments`, `weave_ticket_document_get`, `weave_worker_list`,
+`weave_worker_get`, `weave_decision_get`, `weave_thread_message_get`,
+`weave_worktree_status` and `weave_project_list`. Both attempts share the
 original timeout and caller cancellation signal. HTTP errors, malformed replies,
-inbox, knowledge reads, batches, writes and other servers are excluded.
-Do not layer manual retries on top. External clients including Codex use their
-own transport. This policy cannot prevent or retry a Codex transport failure.
+timeouts, inbox, knowledge reads, batches, writes and other servers are
+excluded. Do not layer manual retries on top. External clients including Codex
+use their own transport. This policy cannot prevent or retry a Codex transport
+failure.
 
 #### Capture and verify an intermittent MCP interruption
 

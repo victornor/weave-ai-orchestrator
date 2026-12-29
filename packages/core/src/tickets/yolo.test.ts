@@ -241,13 +241,12 @@ describe('YOLO mode', () => {
       expect(String(reReview[0]!.input.reason)).toContain(headSha.slice(0, 12));
 
       await markLooked(merge.id, 're-read at the new head', headSha);
-      expect(await tickets.autoMergeSweep()).toBe(0);
-      expect(decisions.get(merge.id).status).toBe('superseded');
-      await tickets.repairApprovals();
-      const replacement = decisions.list({ ticketId: t.id }).find(d => d.status === 'open')!;
-      expect(replacement.target?.['mergeBinding']).toMatchObject({ sha: headSha });
-      await markLooked(replacement.id, 'reviewed replacement', headSha);
+      // VS-1135: the review refines the open card to the live head it records, so the fresh look
+      // grants the same card at the new head instead of superseding it for a stale binding copy.
+      expect(decisions.get(merge.id).target?.['mergeBinding']).toMatchObject({ sha: headSha });
+      expect(decisions.get(merge.id).context).toContain(headSha);
       expect(await tickets.autoMergeSweep()).toBe(1);
+      expect(decisions.get(merge.id).status).toBe('answered');
       expect(tickets.get(t.id).status).toBe('merging');
     });
 

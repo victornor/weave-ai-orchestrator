@@ -400,7 +400,9 @@ describe('MCP endpoint', () => {
     expect((await read('weave_decision_get', { id: d.id })).data).toEqual(form);
 
     const approval = h.runtime.services.decisions.create(weaver, { kind: 'plan_approval', title: 'Approve?' });
-    expect((await read('weave_decision_get', { id: approval.id })).error.code).toBe('not_found');
+    expect((await read('weave_decision_get', { id: approval.id })).data).toMatchObject({
+      view: 'decision_state', id: approval.id, kind: 'plan_approval', status: 'open', review: { status: 'unseen' },
+    });
     expect((await read('weave_decision_get', { id: 'missing' })).error.code).toBe('not_found');
 
     const secretAsk = h.runtime.services.decisions.create(weaver, {
@@ -414,7 +416,9 @@ describe('MCP endpoint', () => {
     const humanAsk = h.runtime.services.decisions.create(weaver, {
       kind: 'question', title: 'Human question', askedByAgentId: 'ag_conductor',
     });
-    expect((await read('weave_decision_get', { id: humanAsk.id })).error.code).toBe('not_found');
+    expect((await read('weave_decision_get', { id: humanAsk.id })).data).toMatchObject({
+      view: 'decision_state', id: humanAsk.id, owner: 'human', status: 'open',
+    });
     h.runtime.ctx.db.run(
       'INSERT INTO workspaces (id, slug, name, ticket_prefix, status, root_path, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)',
       ['foreign', 'foreign', 'Foreign', 'FOREIGN', 'active', '/tmp/foreign', d.createdAt, d.createdAt],
@@ -440,6 +444,45 @@ describe('MCP endpoint', () => {
     await client.close();
   });
 
+
+  it('reports and refreshes the merge binding head on review and exposes it through decision_get', async () => {
+    const { client, h } = await connect({ ...WORKER, agentKind: 'weaver', ticketId: null, agentId: 'ag_conductor' });
+    const weaver = { kind: 'agent', id: 'ag_conductor' } as never;
+    h.runtime.services.decisions = createDecisionsService(h.runtime.ctx, () => h.runtime.services);
+    const sha1 = 'a'.repeat(40);
+    const sha2 = 'b'.repeat(40);
+    h.impls.tickets!['approvalDeliveryHead'] = async () => sha2;
+    h.db.run("INSERT INTO tickets (id, workspace_id, project_id, number, identifier, kind, title, created_by_kind, created_at, updated_at) VALUES ('tk_1','ws1',NULL,42,'ACME-42','change','Merge work','human','t0','t0')");
+    const d = h.runtime.services.decisions.create(weaver, {
+      kind: 'merge_approval', owner: 'human', title: 'Merge', ticketId: 'tk_1',
+      context: `Work product: https://github.com/acme/api/pull/1\nac/x@${sha1} → main (merge method: squash)`,
+      target: { mergeBinding: { url: 'https://github.com/acme/api/pull/1', base: 'main', branch: 'ac/x', sha: sha1, method: 'squash' } },
+    });
+    const read = async (name: string, args: Record<string, unknown>) => {
+      const result = await client.callTool({ name, arguments: args });
+      return JSON.parse((result.content as Array<{ text: string }>)[0]!.text);
+    };
+    const reviewed = await read('weave_decision_review', { decisionId: d.id, status: 'looked', note: 'the diff is clean' });
+    expect(reviewed.ok).toBe(true);
+    expect(reviewed.data).toMatchObject({
+      weaverReviewedHeadSha: sha2,
+      reviewBinding: { reviewedHead: sha2, previousHead: sha1, refreshed: true },
+    });
+    expect(reviewed.data.context).toContain(`ac/x@${sha2}`);
+    const state = await read('weave_decision_get', { id: d.id });
+    expect(state.data).toMatchObject({
+      view: 'decision_state', id: d.id, kind: 'merge_approval', status: 'open',
+      review: { status: 'looked', note: 'the diff is clean', reviewedHeadSha: sha2 },
+      binding: { url: 'https://github.com/acme/api/pull/1', base: 'main', branch: 'ac/x', sha: sha2, method: 'squash' },
+    });
+
+    const plan = h.runtime.services.decisions.create(weaver, { kind: 'plan_approval', owner: 'human', title: 'Plan?' });
+    const planReview = await read('weave_decision_review', { decisionId: plan.id, status: 'looked', note: 'plan is clear' });
+    expect(planReview.ok).toBe(true);
+    expect(planReview.data.reviewBinding).toBeNull();
+    expect(planReview.data.weaverReviewedHeadSha).toBeNull();
+    await client.close();
+  });
 
   it('reads a scout report on another ticket in the worker\'s own project', async () => {
     const { client, h } = await connect();

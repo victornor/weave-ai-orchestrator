@@ -12,6 +12,7 @@ import { parseRetryAfter, planRetry } from './retry.js';
 import { WireLog } from './wire.js';
 import { createMcpClient, type McpClient, type McpTool } from './mcp/client.js';
 import { assignMcpToolNames } from './mcp/naming.js';
+import { isWeaveSafeRead, normalizeWeaveResult, weaveFailureFromError } from './mcp/result.js';
 import { bashDenial, isAllowedByLists, modeToolNames, toolDenial, type PermissionConfig } from './permission.js';
 import { dirname, join, resolve } from 'node:path';
 import { detectTextToolCalls } from './textToolCalls.js';
@@ -231,7 +232,17 @@ export async function runAgentTurn(init: InitMessage, io: LoopIO, signal: AbortS
         if (ref.server !== WEAVE_MCP_SERVER) userMcpWire.set(name, init.mcpServers[ref.server]?.readOnly === true);
         all.set(name, {
           name, description: meta.description, parameters: meta.inputSchema, readOnly: meta.readOnly,
-          run: async (args, ctx) => { const r = await client.callTool(ref.tool, args, ctx.signal); return { text: r.text, isError: r.isError, ...(r.images ? { images: r.images } : {}) }; },
+          run: async (args, ctx) => {
+            try {
+              const r = await client.callTool(ref.tool, args, ctx.signal);
+              const out = ref.server === WEAVE_MCP_SERVER ? normalizeWeaveResult(r) : r;
+              return { text: out.text, isError: out.isError, ...(out.images ? { images: out.images } : {}) };
+            } catch (e) {
+              if (ctx.signal.aborted || ref.server !== WEAVE_MCP_SERVER) throw e;
+              const out = weaveFailureFromError(e, { retryableRead: isWeaveSafeRead(ref.tool) });
+              return { text: out.text, isError: out.isError, ...(out.images ? { images: out.images } : {}) };
+            }
+          },
         });
       }
     } catch (e) { if (e instanceof StepFailure) { emit('error', { code: e.err.code, family: e.err.family, message: e.err.message }); return finish(result({ exitCode: 1, error: e.err }), true); } throw e; }

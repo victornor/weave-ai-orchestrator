@@ -12,7 +12,7 @@ export async function publishReviewHead(h: TestHarness, ticketId: string): Promi
   mkdirSync(path, { recursive: true });
   const branch = reviewPr.headRefName;
   await git(['init', '-b', branch], path);
-  await git(['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'review'], path);
+  await git(['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', `review-${Date.now()}-${Math.random()}`], path);
   if (!h.db.get('SELECT id FROM worktrees WHERE ticket_id = ?', [ticketId])) {
     h.db.insert('worktrees', { id: newId(), projectId: h.projectId, ticketId, agentId: null, provider: 'git', path, branch, status: 'active', createdAt: nowIso() });
   }

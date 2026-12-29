@@ -612,6 +612,88 @@ describe('real core services over HTTP', () => {
     });
   });
 
+  describe('weave_human_send thread resolution (VS-1135)', () => {
+    async function runForWake(harness: ReturnType<typeof makeHarness>, services: ReturnType<typeof createCore>, wake: { id: string }, runId: string): Promise<string> {
+      harness.db.insert('runs', {
+        id: runId, workspaceId: harness.workspaceId, agentId: harness.conductorId, ticketId: null,
+        wakeupIdsJson: [wake.id], runtimeId: 'claude', model: null, status: 'queued',
+        turnEpoch: 1, cwd: '/tmp', retryOfRunId: null, createdAt: new Date().toISOString(),
+      });
+      return signRunToken(runTokenSecret(harness.ctx.db), {
+        workspaceId: harness.workspaceId, runId, agentId: harness.conductorId, agentKind: 'weaver', projectId: null, ticketId: null, roleId: null,
+      });
+    }
+    const send = (app: ReturnType<typeof createApp>, harness: ReturnType<typeof makeHarness>, token: string, input: Record<string, unknown>) =>
+      app.fetch(new Request(`http://127.0.0.1/api/w/${harness.workspaceId}/agent/tools/weave_human_send`, {
+        method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ input }),
+      }));
+
+    it('resolves a system wake with no threadId to the primary thread and records the message', async () => {
+      const { deps, harness } = boot();
+      const app = createApp(deps);
+      const services = deps.workspaces.get(harness.workspaceId)!.services;
+      const primary = services.threads.bindOrGet('web', 'web-primary', null, 'Victor');
+      const wake = services.wake.enqueue(harness.conductorId, {
+        source: 'system', reason: 'daemon upgraded', payload: { kind: 'daemon.upgraded' }, requestedBy: { kind: 'system', id: null },
+      });
+      const token = await runForWake(harness, services, wake, 'run_system_summary');
+      const res = await send(app, harness, token, { body: 'Upgrade summary for the human.' });
+      const payload = await res.json();
+      expect(payload.ok).toBe(true);
+      expect(payload.data).toMatchObject({ threadId: primary.id, source: 'primary', deliveryStatus: expect.any(String), messageId: expect.any(String) });
+      const stored = services.threads.messages(primary.id).at(-1);
+      expect(stored).toMatchObject({ id: payload.data.messageId, body: 'Upgrade summary for the human.', direction: 'outbound' });
+    });
+
+    it('uses the human-message wake thread and reports the wake source', async () => {
+      const { deps, harness } = boot();
+      const app = createApp(deps);
+      const services = deps.workspaces.get(harness.workspaceId)!.services;
+      const thread = services.threads.bindOrGet('web', 'web-human', null, 'Victor');
+      await services.threads.inbound({ kind: 'human', id: null }, thread.id, 'hello');
+      const wake = services.wake.listForAgent(harness.conductorId, ['queued'])[0]!;
+      const token = await runForWake(harness, services, wake, 'run_wake_thread');
+      const payload = await (await send(app, harness, token, { body: 'reply here' })).json();
+      expect(payload.ok).toBe(true);
+      expect(payload.data).toMatchObject({ threadId: thread.id, source: 'wake' });
+      expect(services.threads.messages(thread.id).at(-1)?.body).toBe('reply here');
+    });
+
+    it('ignores a wake thread owned by another agent and falls back to the primary thread', async () => {
+      const { deps, harness } = boot();
+      const app = createApp(deps);
+      const services = deps.workspaces.get(harness.workspaceId)!.services;
+      const primary = services.threads.bindOrGet('web', 'web-primary-2', null, 'Victor');
+      const other = services.threads.createOwned('other-agent', { humanLabel: 'Plan' });
+      const wake = services.wake.enqueue(harness.conductorId, {
+        source: 'system', reason: 'odd wake', payload: { threadId: other.id }, requestedBy: { kind: 'system', id: null },
+      });
+      const token = await runForWake(harness, services, wake, 'run_foreign_thread');
+      const payload = await (await send(app, harness, token, { body: 'go to primary' })).json();
+      expect(payload.data).toMatchObject({ threadId: primary.id, source: 'primary' });
+      expect(services.threads.messages(primary.id).at(-1)?.body).toBe('go to primary');
+      expect(services.threads.messages(other.id)).toEqual([]);
+    });
+
+    it('honours an explicit threadId and returns not_found for an unknown one without storing', async () => {
+      const { deps, harness } = boot();
+      const app = createApp(deps);
+      const services = deps.workspaces.get(harness.workspaceId)!.services;
+      const explicit = services.threads.bindOrGet('web', 'web-explicit', null, 'Victor');
+      const wake = services.wake.enqueue(harness.conductorId, { source: 'system', reason: 'sys', payload: {}, requestedBy: { kind: 'system', id: null } });
+      const token = await runForWake(harness, services, wake, 'run_explicit_thread');
+      const ok = await (await send(app, harness, token, { threadId: explicit.id, body: 'explicit target' })).json();
+      expect(ok.ok).toBe(true);
+      expect(ok.data).toMatchObject({ threadId: explicit.id, messageId: expect.any(String) });
+      expect(services.threads.messages(explicit.id).at(-1)?.body).toBe('explicit target');
+      const before = services.threads.messages(explicit.id).length;
+      const bad = await (await send(app, harness, token, { threadId: 'missing-thread', body: 'nowhere' })).json();
+      expect(bad).toMatchObject({ ok: false, error: { code: 'not_found' } });
+      expect(services.threads.messages(explicit.id)).toHaveLength(before);
+    });
+  });
+
   describe('weave_human_send attachments (VS-273)', () => {
     async function weaverToken(harness: ReturnType<typeof makeHarness>): Promise<string> {
       return signRunToken(runTokenSecret(harness.ctx.db), {

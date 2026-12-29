@@ -5,6 +5,7 @@ import type { WorkspaceContext } from '../context.js';
 import { recordActivity } from '../events.js';
 import { tx } from '../tickets/tx.js';
 import { interruptRunForSteer, steerInterruptTarget } from '../runs/active.js';
+import { mergeCopy } from '../tickets/merge-binding.js';
 import { WORKERS_RUNTIME_CORRELATION } from '../models/index.js';
 import { isReclaimTarget } from '../workers/retained.js';
 
@@ -66,6 +67,51 @@ export function createDecisionsService(ctx: WorkspaceContext, deps: () => CoreSe
       inputs: d.inputs.map(({ key, label, type, required, description, choices, allowOther }) => ({
         key, label, type, required: required ?? false, description, choices: choices?.map(choice), allowOther,
       })),
+    };
+  }
+  /** VS-1135: a read-only recorded state view of any decision in this workspace for the owning weaver. */
+  function decisionState(agentId: string, id: string) {
+    if (agentId !== conductorId()) return null;
+    const d = find(id);
+    if (!d) return null;
+    const full = get(id);
+    const choice = ({ key, label, description, recommended }: NonNullable<DecisionInput['choices']>[number]) =>
+      ({ key, label, description, recommended });
+    const inputs = full.inputs.map(({ key, label, type, required, description, choices, allowOther }) => ({
+      key, label, type, required: required ?? false, description, choices: choices?.map(choice), allowOther,
+    }));
+    const secretKeys = new Set(full.inputs.filter((i) => i.type === 'secret').map((i) => i.key));
+    const answerInputs = full.answerInputs
+      ? Object.fromEntries(Object.entries(full.answerInputs).filter(([key]) => !secretKeys.has(key)))
+      : null;
+    const rawBinding = full.target && typeof full.target === 'object'
+      ? (full.target as Record<string, unknown>)['mergeBinding']
+      : null;
+    const binding = rawBinding && typeof rawBinding === 'object'
+      ? (() => {
+          const b = rawBinding as Record<string, unknown>;
+          const pick = (k: string): string | null => (typeof b[k] === 'string' ? b[k] as string : null);
+          return { url: pick('url'), branch: pick('branch'), base: pick('base'), sha: pick('sha'), method: pick('method') };
+        })()
+      : null;
+    return {
+      view: 'decision_state',
+      id: full.id, ticketId: full.ticketId, projectId: full.projectId, kind: full.kind, owner: full.owner,
+      askedByAgentId: full.askedByAgentId, title: full.title, context: full.context, options: full.options.map(choice),
+      allowFreeText: full.allowFreeText, recommendation: full.recommendation, inputs, status: full.status,
+      createdAt: full.createdAt, expiresAt: full.expiresAt ?? null, correlationKey: full.correlationKey ?? null,
+      review: {
+        status: full.weaverReviewStatus ?? 'unseen', reviewedAt: full.weaverReviewedAt ?? null,
+        note: full.weaverReviewNote ?? null, waitingOn: full.weaverReviewWaitingOn ?? null,
+        reviewedByAgentId: full.weaverReviewedByAgentId ?? null, reviewedHeadSha: full.weaverReviewedHeadSha ?? null,
+      },
+      answer: {
+        key: full.answerKey ?? null, text: full.answerText ?? null, inputs: answerInputs,
+        answeredByKind: full.answeredByKind ?? null, answeredById: full.answeredById ?? null,
+        answeredAt: full.answeredAt ?? null, authorKind: full.answerAuthorKind ?? null,
+        relayedFromMessageId: full.relayedFromMessageId ?? null, responses: full.responses ?? [],
+      },
+      binding,
     };
   }
   function wake(agentId: string | null | undefined, source: Parameters<CoreServices['wake']['enqueue']>[1]['source'], reason: string, payload: Record<string, unknown> = {}, idempotencyKey?: string): void {
@@ -925,8 +971,9 @@ export function createDecisionsService(ctx: WorkspaceContext, deps: () => CoreSe
     if (waitingOn && waitingOn.length > WEAVER_REVIEW_WAITING_ON_MAX) {
       throw new OcError('validation', `waiting on is at most ${WEAVER_REVIEW_WAITING_ON_MAX} characters`);
     }
+    const reviewedHead = input.reviewedHead ?? null;
     const marked = tx(db, () => {
-      db.update('decisions', d.id, {
+      const patch: Record<string, unknown> = {
         weaverReviewStatus: input.status,
         weaverReviewedAt: nowIso(),
         weaverReviewNote: note,
@@ -934,8 +981,21 @@ export function createDecisionsService(ctx: WorkspaceContext, deps: () => CoreSe
         weaverReviewedByAgentId: actor.id,
         // VS-365: the delivery head this review was made against, so a held merge approval whose head
         // later moves can wake the weaver. Null when the caller could not resolve one.
-        weaverReviewedHeadSha: input.reviewedHead ?? null,
-      });
+        weaverReviewedHeadSha: reviewedHead,
+      };
+      if (d.kind === 'merge_approval' && d.status === 'open' && reviewedHead && d.target && typeof d.target === 'object') {
+        const target = d.target as Record<string, unknown>;
+        const binding = target['mergeBinding'];
+        if (binding && typeof binding === 'object' && typeof (binding as Record<string, unknown>)['sha'] === 'string') {
+          const previousHead = String((binding as Record<string, unknown>)['sha']);
+          if (!sameGitSha(previousHead, reviewedHead)) {
+            const nextBinding = { ...(binding as Record<string, unknown>), sha: reviewedHead };
+            patch['targetJson'] = { ...target, mergeBinding: nextBinding };
+            patch['context'] = mergeCopy(nextBinding as { url: string; base: string; branch: string; sha: string; method: string }).context;
+          }
+        }
+      }
+      db.update('decisions', d.id, patch);
       const next = get(d.id);
       recordActivity(db, ws, actor, 'decision.review', 'decision', d.id, { status: input.status }, d.ticketId);
       ctx.events.emit('decision.updated', 'decision', d.id, next);
@@ -957,6 +1017,7 @@ export function createDecisionsService(ctx: WorkspaceContext, deps: () => CoreSe
     create,
     get,
     workerQuestionForm,
+    decisionState,
 
     list(filter = {}) {
       const where: string[] = ['workspace_id = ?'];

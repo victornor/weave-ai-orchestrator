@@ -2,7 +2,8 @@
 import type { Command } from 'commander';
 import { resolve as resolvePath } from 'node:path';
 import { ApiError } from '../api.js';
-import { emit, fields, style, table, write } from '../output.js';
+import { formatBytes } from '@weave-ai/render';
+import { emit, fields, isJson, style, table, write, writeErr } from '../output.js';
 import { loadContexts, putContext } from '../contexts.js';
 import { items, run, session } from './util.js';
 
@@ -101,6 +102,65 @@ Example: weave workspace set-default knowledgeBudgetTokens.project=20000`)
     }));
 
   workspace
+    .command('clean-disk')
+    .description('reclaim disk from finished workers: derived build outputs, archives, landed homes, optionally project clones (VS-1146)')
+    .option('--dry-run', 'list candidates, estimated bytes and refusals, and delete nothing')
+    .option('--ignore-age', 'also reclaim landed homes inside the retention window; only the age rule is skipped')
+    .option('--include-clones', 'also remove derived build outputs from project clones with no live worker checkout')
+    .action(async (opts: Record<string, boolean>, command: Command) => run(async () => {
+      const dryRun = opts['dryRun'] === true;
+      const ignoreAge = opts['ignoreAge'] === true;
+      const includeClones = opts['includeClones'] === true;
+      const { client } = await session(command);
+      const post = (body: { dryRun: boolean; ignoreAge: boolean; includeClones: boolean }): Promise<CleanDiskResult> =>
+        client.wpost<CleanDiskResult>('/clean-disk', body);
+      let r: CleanDiskResult;
+      if (!dryRun && ignoreAge) {
+        const [base, wide] = await Promise.all([
+          post({ dryRun: true, ignoreAge: false, includeClones }),
+          post({ dryRun: true, ignoreAge: true, includeClones }),
+        ]);
+        const more = wide.homes.candidates.length - base.homes.candidates.length;
+        if (!isJson()) write(style.warn(`ignoring the ${wide.windowDays}-day window: ${more} more home(s) become eligible`));
+        r = await post({ dryRun: false, ignoreAge: true, includeClones });
+      } else {
+        r = await post({ dryRun, ignoreAge, includeClones });
+      }
+      emit(r, () => {
+        const verb = r.dryRun ? 'would free' : 'freed';
+        write(`${style.ok(r.dryRun ? 'dry run' : 'cleaned')} — ${verb} ${formatBytes(r.bytes.total)} (build outputs ${formatBytes(r.bytes.buildOutputs)}, archives ${formatBytes(r.bytes.archives)}, homes ${formatBytes(r.bytes.homes)}, clones ${formatBytes(r.bytes.clones)})`);
+        table(r.buildOutputs.candidates, [
+          { header: 'WORKER', get: (c) => c.directory },
+          { header: 'TICKET', get: (c) => c.ticket ?? '' },
+          { header: 'PATHS', get: (c) => c.paths.join(', ') },
+          { header: 'SIZE', get: (c) => formatBytes(c.bytes), align: 'right' },
+        ], { empty: 'no derived build outputs to clean' });
+        table(r.archives.pruned, [
+          { header: 'ARCHIVE', get: (a) => a.directory },
+          { header: 'WHY', get: (a) => a.reason },
+          { header: 'SIZE', get: (a) => formatBytes(a.bytes), align: 'right' },
+        ], { empty: 'no worker archives to prune' });
+        for (const k of r.archives.kept) write(style.dim(`kept archive ${k.directory}: ${k.reason}`));
+        const homeRows = r.dryRun ? r.homes.candidates : r.homes.reclaimed;
+        table(homeRows, [
+          { header: 'WORKER', get: (h) => h.workerId },
+          { header: 'TICKET', get: (h) => h.ticket ?? '' },
+          { header: 'BRANCH', get: (h) => h.branch ?? '' },
+          { header: 'SIZE', get: (h) => (h.bytes == null ? '' : formatBytes(h.bytes)), align: 'right' },
+        ], { empty: 'no landed worker homes to reclaim' });
+        for (const s of r.homes.skipped) write(style.dim(`kept ${s.workerId ?? s.directory}: ${s.reason}${s.detail ? ` (${s.detail})` : ''}`));
+        for (const f of r.homes.failed) writeErr(`${f.workerId}: ${f.error}`);
+        table(r.clones.entries, [
+          { header: 'PROJECT', get: (p) => p.slug },
+          { header: 'PATHS', get: (p) => p.paths.join(', ') },
+          { header: 'SIZE', get: (p) => formatBytes(p.bytes), align: 'right' },
+        ], { empty: r.includeClones ? 'no project clone build outputs to clean' : 'project clones not cleaned (use --include-clones)' });
+        for (const s of r.clones.skipped) write(style.dim(`kept project clone ${s.slug}: ${s.reason}`));
+        if (r.dryRun) write(style.dim('Re-run without --dry-run to reclaim. Unlanded work is never removed.'));
+      });
+    }));
+
+  workspace
     .command('export')
     .description('write a portable package of this workspace on the daemon host')
     .option('--out <dir>', 'target directory on the daemon host (default: <workspace>/exports/<timestamp>)')
@@ -177,4 +237,28 @@ function coerce(value: string): unknown {
   if (value === 'false') return false;
   if (/^-?\d+$/.test(value)) return Number(value);
   return value;
+}
+
+interface CleanDiskResult {
+  dryRun: boolean;
+  ignoreAge: boolean;
+  includeClones: boolean;
+  windowDays: number;
+  archiveMaxCount: number;
+  bytes: { buildOutputs: number; archives: number; homes: number; clones: number; total: number };
+  buildOutputs: { candidates: Array<{ directory: string; ticket: string | null; paths: string[]; bytes: number }> };
+  archives: {
+    pruned: Array<{ directory: string; reason: string; bytes: number | null }>;
+    kept: Array<{ directory: string; reason: string }>;
+  };
+  homes: {
+    candidates: Array<{ workerId: string; ticket: string | null; branch: string | null; bytes?: number | null }>;
+    reclaimed: Array<{ workerId: string; ticket?: string | null; branch?: string | null; bytes?: number | null }>;
+    skipped: Array<{ workerId: string | null; directory: string; reason: string; detail: string }>;
+    failed: Array<{ workerId: string; error: string }>;
+  };
+  clones: {
+    entries: Array<{ slug: string; paths: string[]; bytes: number }>;
+    skipped: Array<{ slug: string; reason: string }>;
+  };
 }

@@ -24,6 +24,7 @@ import { handoverCommentBody, reconcileHandover, type HandoverSnapshot } from '.
 import { sweepScratchWorktrees } from '../tickets/scratch.js';
 import { requestedRunnerLabels, runnerGaps } from '../forge/runners.js';
 import { reportInheritedWorkerIdentities } from '../projects/identity.js';
+import { pruneWorkerArchives } from '../workers/diskCleanup.js';
 
 const TICK_MS = 15_000;
 const LIVENESS_EVERY_MS = 60_000;
@@ -1660,20 +1661,15 @@ export function createSupervisor(ctx: WorkspaceContext, deps: () => CoreServices
       if (r.logPath) ctx.db.update('runs', r.id, { logPath: null });
     }
 
-    const archiveCutoff = Date.now() - (ctx.config.defaults.workerArchiveDays ?? 30) * DAY_MS;
+    // VS-1146: archive retention by age and configurable count, never pruning a protected entry.
     let archivesPruned = 0;
-    if (existsSync(ctx.paths.archive)) {
-      for (const entry of readdirSync(ctx.paths.archive, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue;
-        const dir = join(ctx.paths.archive, entry.name);
-        const agent = ctx.db.get<{ retiredAt: string | null }>('SELECT retired_at FROM agents WHERE id = ?', [entry.name]);
-        let at = agent?.retiredAt ? Date.parse(agent.retiredAt) : NaN;
-        if (!Number.isFinite(at)) { try { at = statSync(dir).mtimeMs; } catch { continue; } }
-        if (at > archiveCutoff) continue;
-        try { rmSync(dir, { recursive: true, force: true }); archivesPruned += 1; }
-        catch (e) { log.warn({ workerId: entry.name, err: String(e) }, 'worker archive removal failed'); }
+    try {
+      const archives = await pruneWorkerArchives(ctx, SYSTEM, { dryRun: false });
+      archivesPruned = archives.pruned.length;
+      if (archives.pruned.length || archives.kept.length) {
+        log.info({ pruned: archives.pruned.length, kept: archives.kept.length, bytes: archives.bytes }, 'worker archive retention');
       }
-    }
+    } catch (e) { log.warn({ err: String(e) }, 'worker archive retention failed'); }
     // VS-859: the same pass also reclaims finished workers' homes. A failure here is logged and never
     // blocks the next pass; the sweep itself already refuses and reports per candidate.
     if (typeof deps().workers.reclaimFinishedHomes === 'function') {
@@ -1683,6 +1679,15 @@ export function createSupervisor(ctx: WorkspaceContext, deps: () => CoreServices
           log.info({ reclaimed: homes.reclaimed.length, skipped: homes.skipped.length, failed: homes.failed.length }, 'worker home retention');
         }
       } catch (e) { log.warn({ err: String(e) }, 'worker home retention failed'); }
+    }
+    // VS-1146: strip derived build outputs from the finished homes the sweep kept (unlanded or dirty).
+    if (typeof deps().workers.cleanFinishedBuildOutputs === 'function') {
+      try {
+        const cleaned = await deps().workers.cleanFinishedBuildOutputs(SYSTEM, { dryRun: false });
+        if (cleaned.cleaned.length) {
+          log.info({ cleaned: cleaned.cleaned.length, bytes: cleaned.bytes, failed: cleaned.failed.length }, 'worker build outputs cleaned');
+        }
+      } catch (e) { log.warn({ err: String(e) }, 'worker build output cleanup failed'); }
     }
 
     if (runsPruned || archivesPruned) log.info({ runsPruned, archivesPruned }, 'retention sweep');

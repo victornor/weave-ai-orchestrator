@@ -69,6 +69,17 @@ export function workspaceRoutes(deps: AppDeps): Hono<AppEnv> {
     return c.json(exportWorkspace(ws.ctx, out ? { out: resolve(out) } : {}), 201);
   });
 
+  // VS-1146: one-time disk cleanup for the backlog — derived outputs, archive retention, landed homes
+  // and (opt-in) project clones. Reuses the same safety checks as the automatic paths.
+  app.post('/clean-disk', async (c) => {
+    const { dryRun, ignoreAge, includeClones } = await body(c, z.object({
+      dryRun: z.boolean().default(true),
+      ignoreAge: z.boolean().default(false),
+      includeClones: z.boolean().default(false),
+    }).strict());
+    return c.json(await c.get('ws').services.workers.cleanDisk(c.get('actor'), { dryRun, ignoreAge, includeClones }));
+  });
+
   app.get('/briefing', (c) => c.json(c.get('ws').services.briefing.snapshot()));
   /**
    * VS-550: every ticket in this workspace created from a plan draft, with the plan it came from and

@@ -73,6 +73,7 @@ export const ROUTES: RouteRow[] = [
   { method: 'GET', path: `${W}/events`, tag: 'workspace', summary: 'SSE event stream; ?after=<seq> replays the outbox', auth: 'session' },
   { method: 'GET', path: `${W}/briefing`, tag: 'workspace', summary: 'Deterministic briefing snapshot', auth: 'session' },
   { method: 'POST', path: `${W}/transcribe`, tag: 'workspace', summary: 'Audio to text for this workspace', auth: 'session', mutating: true },
+  { method: 'POST', path: `${W}/clean-disk`, tag: 'workspace', summary: 'Clean derived build outputs, prune worker archives and reclaim landed worker homes; reports bytes freed (VS-1146)', auth: 'session', mutating: true },
 
   { method: 'GET', path: `${W}/models`, tag: 'workspace', summary: 'Effective model settings plus locked flags for daemon overlays', auth: 'session' },
   { method: 'PUT', path: `${W}/models`, tag: 'workspace', summary: 'Replace unlocked model settings; omitted workerOptions keeps the catalog', auth: 'session', mutating: true },

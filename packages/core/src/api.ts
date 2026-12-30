@@ -435,6 +435,8 @@ export interface ReclaimableHome {
   branch: string | null;
   /** False when the home has no `work/` directory: nothing but rendered files is left to delete. */
   hasWorktree: boolean;
+  /** VS-1146: bytes on disk for the home when a caller asked for sizes (the one-time cleanup command). */
+  bytes?: number | null;
 }
 /** VS-859: a finished worker (or an unidentified directory) the sweep left alone, and why. */
 export interface SkippedHome {
@@ -458,6 +460,59 @@ export interface ReclaimHomesResult {
   reclaimed: ReclaimableHome[];
   skipped: SkippedHome[];
   failed: Array<{ workerId: string; error: string }>;
+}
+/** VS-1146: one finished worker checkout whose derived build outputs were removed or are planned. */
+export interface BuildOutputCleanupEntry {
+  workerId: string;
+  directory: string;
+  name: string | null;
+  status: S.AgentStatus;
+  ticket: string | null;
+  paths: string[];
+  bytes: number;
+}
+export interface CleanBuildOutputsResult {
+  dryRun: boolean;
+  candidates: BuildOutputCleanupEntry[];
+  cleaned: BuildOutputCleanupEntry[];
+  failed: Array<{ workerId: string; error: string }>;
+  /** Bytes freed (or, in a dry run, the bytes that would be freed). */
+  bytes: number;
+}
+export interface PrunedArchiveEntry { directory: string; bytes: number | null; reason: 'age' | 'count' }
+export interface KeptArchiveEntry { directory: string; reason: string }
+export interface PruneArchivesResult {
+  dryRun: boolean;
+  windowDays: number;
+  maxCount: number;
+  pruned: PrunedArchiveEntry[];
+  kept: KeptArchiveEntry[];
+  /** Bytes freed (or, in a dry run, the bytes that would be freed). */
+  bytes: number;
+}
+export interface CloneCleanupEntry { projectId: string; slug: string; clonePath: string; paths: string[]; bytes: number }
+export interface CloneCleanupSkip { projectId: string; slug: string; reason: string }
+export interface CleanProjectClonesResult {
+  enabled: boolean;
+  dryRun: boolean;
+  entries: CloneCleanupEntry[];
+  skipped: CloneCleanupSkip[];
+  /** Bytes freed (or, in a dry run, the bytes that would be freed). */
+  bytes: number;
+}
+/** VS-1146: the one-time `weave workspace clean-disk` result. */
+export interface CleanDiskResult {
+  dryRun: boolean;
+  ignoreAge: boolean;
+  includeClones: boolean;
+  windowDays: number;
+  archiveMaxCount: number;
+  buildOutputs: CleanBuildOutputsResult;
+  archives: PruneArchivesResult;
+  homes: ReclaimHomesResult;
+  clones: CleanProjectClonesResult;
+  /** Bytes represented by this run (freed, or in a dry run the bytes that would be freed). */
+  bytes: { buildOutputs: number; archives: number; homes: number; clones: number; total: number };
 }
 export interface WorkersService {
   list(filter?: { status?: S.AgentStatus[]; kinds?: S.AgentKind[]; projectId?: string; roleId?: string; includeRetired?: boolean }): S.Agent[];
@@ -554,7 +609,14 @@ export interface WorkersService {
    * (an explicit operator opt-in for a one-off backlog reclaim); it never relaxes a safety gate. The
    * retention pass always passes false. `now` is a test seam for the cutoff only.
    */
-  reclaimFinishedHomes(actor: Actor, opts: { dryRun: boolean; now?: number; ignoreAge?: boolean }): Promise<ReclaimHomesResult>;
+  reclaimFinishedHomes(actor: Actor, opts: { dryRun: boolean; now?: number; ignoreAge?: boolean; measureSizes?: boolean }): Promise<ReclaimHomesResult>;
+  /**
+   * VS-1146: remove git-ignored derived build outputs from finished (`done`/`retired`) worker and
+   * planner checkouts, never touching tracked or untracked non-ignored work. Safe for unlanded copies.
+   */
+  cleanFinishedBuildOutputs(actor: Actor, opts: { dryRun: boolean }): Promise<CleanBuildOutputsResult>;
+  /** VS-1146: the one-time backlog cleanup — build outputs, archive retention, landed homes and (opt-in) project clones. */
+  cleanDisk(actor: Actor, opts: { dryRun: boolean; ignoreAge?: boolean; includeClones?: boolean }): Promise<CleanDiskResult>;
   /**
    * VS-955: the last retained-copy scan — every `workers/` checkout kept because its work has not
    * landed, with size, class, age and reasons. Read from the stored scan; never walks the disk.

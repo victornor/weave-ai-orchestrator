@@ -98,6 +98,62 @@ describe('weave worker handback', () => {
   });
 });
 
+describe('weave workspace clean-disk (VS-1146)', () => {
+  const result = (dryRun: boolean, ignoreAge = false, includeClones = false, moreHomes = 0) => ({
+    dryRun, ignoreAge, includeClones, windowDays: 30, archiveMaxCount: 50,
+    bytes: { buildOutputs: 4096, archives: 2048, homes: 1024, clones: includeClones ? 8192 : 0, total: 7168 + (includeClones ? 8192 : 0) },
+    buildOutputs: { candidates: [{ workerId: 'w1', directory: 'w1', name: 'Worker 1', status: 'done', ticket: 'VS-1', paths: ['node_modules'], bytes: 4096 }], cleaned: dryRun ? [] : [{ workerId: 'w1', directory: 'w1', name: 'Worker 1', status: 'done', ticket: 'VS-1', paths: ['node_modules'], bytes: 4096 }], failed: [], bytes: 4096 },
+    archives: { dryRun, windowDays: 30, maxCount: 50, pruned: [{ directory: 'old', bytes: 2048, reason: 'age' }], kept: [{ directory: 'live', reason: 'agent is active' }], bytes: 2048 },
+    homes: {
+      dryRun, ignoreAge, windowDays: 30,
+      candidates: Array.from({ length: 1 + moreHomes }, (_, i) => ({ workerId: `h${i}`, name: `Home ${i}`, kind: 'worker', status: 'done', ticket: `VS-${i}`, branch: `ac/vs-${i}-done`, hasWorktree: true, bytes: 1024 })),
+      reclaimed: dryRun ? [] : [{ workerId: 'h0', name: 'Home 0', kind: 'worker', status: 'done', ticket: 'VS-0', branch: 'ac/vs-0-done', hasWorktree: true, bytes: 1024 }],
+      skipped: [{ workerId: 'dirty', directory: 'dirty', name: 'Dirty', kind: 'worker', status: 'done', reason: 'worktree has uncommitted changes', detail: '1 tracked' }],
+      failed: [],
+    },
+    clones: { enabled: includeClones, dryRun, entries: includeClones ? [{ projectId: 'p1', slug: 'api', clonePath: '/p/api', paths: ['node_modules'], bytes: 8192 }] : [], skipped: [], bytes: includeClones ? 8192 : 0 },
+  });
+
+  it('dry-run posts dryRun true and reports estimated bytes and refusals', async () => {
+    routes['POST /api/w/ws1/clean-disk'] = () => ({ body: result(true) });
+    const { out } = await cli('workspace', 'clean-disk', '--dry-run');
+    expect(calls.find((c) => c.path.endsWith('/clean-disk'))?.body).toEqual({ dryRun: true, ignoreAge: false, includeClones: false });
+    expect(out).toContain('would free');
+    expect(out).toContain('node_modules');
+    expect(out).toContain('worktree has uncommitted changes');
+  });
+
+  it('real run reports bytes freed and leaves clones off unless asked', async () => {
+    routes['POST /api/w/ws1/clean-disk'] = () => ({ body: result(false) });
+    const { out } = await cli('workspace', 'clean-disk');
+    expect(calls.find((c) => c.path.endsWith('/clean-disk'))?.body).toEqual({ dryRun: false, ignoreAge: false, includeClones: false });
+    expect(out).toContain('freed');
+    expect(out).toContain('project clones not cleaned');
+  });
+
+  it('--include-clones is sent explicitly and listed', async () => {
+    routes['POST /api/w/ws1/clean-disk'] = () => ({ body: result(false, false, true) });
+    const { out } = await cli('workspace', 'clean-disk', '--include-clones');
+    expect(calls.find((c) => c.path.endsWith('/clean-disk'))?.body).toEqual({ dryRun: false, ignoreAge: false, includeClones: true });
+    expect(out).toContain('api');
+  });
+
+  it('--ignore-age announces what it widens before deleting', async () => {
+    routes['POST /api/w/ws1/clean-disk'] = (raw) => {
+      const b = raw as { dryRun: boolean; ignoreAge: boolean; includeClones: boolean };
+      return { body: result(b.dryRun, b.ignoreAge, b.includeClones, b.ignoreAge ? 2 : 0) };
+    };
+    const { out } = await cli('workspace', 'clean-disk', '--ignore-age');
+    expect(out).toContain('ignoring the 30-day window: 2 more home(s) become eligible');
+    const posts = calls.filter((c) => c.path.endsWith('/clean-disk')).map((c) => c.body);
+    expect(posts).toEqual([
+      { dryRun: true, ignoreAge: false, includeClones: false },
+      { dryRun: true, ignoreAge: true, includeClones: false },
+      { dryRun: false, ignoreAge: true, includeClones: false },
+    ]);
+  });
+});
+
 describe('weave worker prune-homes (VS-859)', () => {
   const result = (dryRun: boolean, ignoreAge = false, candidates = 1) => ({
     dryRun,

@@ -66,7 +66,7 @@ describe('command tree', () => {
     ['weaver', ['show', 'reset-session']],
     // Model selection, whole and entire (VS-77).
     ['models', ['show', 'set', 'inherit', 'options']],
-    ['workspace', ['list', 'use', 'register', 'unregister', 'set-default', 'pause', 'resume', 'export', 'import']],
+    ['workspace', ['list', 'use', 'register', 'unregister', 'set-default', 'pause', 'resume', 'export', 'import', 'clean-disk']],
     ['runs', ['list', 'show', 'tail', 'cancel']],
     ['knowledge', ['show', 'edit', 'note', 'lint', 'curate', 'revert']],
     ['specs', ['list', 'show', 'changes', 'search', 'explore']],

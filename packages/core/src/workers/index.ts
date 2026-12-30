@@ -7,7 +7,7 @@ import {
 } from '@weave-ai/shared';
 import type { WorktreeProvider } from '@weave-ai/plugin-sdk';
 import type { WorkspaceContext } from '../context.js';
-import type { Actor, CoreServices, HandoverEndResult, HandoverStartResult, ReclaimableHome, ReclaimHomesResult, SkippedHome, TicketCreateInput, WorkerMessageOutcome, WorkersService } from '../api.js';
+import type { Actor, CleanBuildOutputsResult, CleanDiskResult, CoreServices, HandoverEndResult, HandoverStartResult, ReclaimableHome, ReclaimHomesResult, SkippedHome, TicketCreateInput, WorkerMessageOutcome, WorkersService } from '../api.js';
 import { recordActivity } from '../events.js';
 import { recordHumanInputEvent, runState } from '../runs/active.js';
 import { renderHome } from './home.js';
@@ -20,7 +20,8 @@ import { landedWorkTest, recordedMergeOf, worktreeChanges } from '../worktrees/l
 import { branchExists, configureGitWorktreeIdentity, git, resolveWorkerGitIdentity, worktreeState } from '../util/git.js';
 import { removeCheckoutByPath } from '../worktrees/git.js';
 import { buildHandoverCommand } from './resume-command.js';
-import { createRetainedCopies } from './retained.js';
+import { createRetainedCopies, measureBytes } from './retained.js';
+import { cleanFinishedWorkerOutputs, cleanProjectClones, cleanWorktreeOutputs, pruneWorkerArchives } from './diskCleanup.js';
 import { sessionActivitySignal } from './activity-signal.js';
 import { handoverCommentBody, reconcileHandover, type HandoverSnapshot } from './handover-reconcile.js';
 
@@ -116,6 +117,13 @@ export function agentNeedsCheckout(agent: { kind: string; projectId: string | nu
 export function createWorkersService(ctx: WorkspaceContext, deps: () => CoreServices): WorkersService {
   const log = ctx.log('daemon');
   const sessions = createSessions(ctx);
+  /** VS-1146: strip derived build outputs before refusing to retire a finished worker. */
+  const cleanOutputsBeforeRefuse = async (actor: Actor, agent: Agent, worktreePath: string): Promise<void> => {
+    try {
+      const cleaned = await cleanWorktreeOutputs(ctx, actor, agent, worktreePath);
+      if (cleaned.error) log.warn({ workerId: agent.id, err: cleaned.error }, 'cleaning build outputs before a refused retirement failed');
+    } catch (e) { log.warn({ workerId: agent.id, err: String(e) }, 'cleaning build outputs before a refused retirement failed'); }
+  };
   /** Worker id → epoch ms of the last forge PR refresh (VS-333); lost on daemon restart, which just re-reads once. */
   const prRefreshedAt = new Map<string, number>();
 
@@ -1014,6 +1022,7 @@ export function createWorkersService(ctx: WorkspaceContext, deps: () => CoreServ
         if (!verdict.landed) {
           ctx.db.update('worktrees', wt.id, { status: 'dirty', lastVerifiedAt: nowIso(), landedEvidenceJson: verdict.evidence });
           log.info({ workerId, reason: verdict.reason }, 'worker not retired: work has not landed');
+          await cleanOutputsBeforeRefuse(actor, agent, wt.path);
           return refuse(verdict.reason);
         }
 
@@ -1024,6 +1033,7 @@ export function createWorkersService(ctx: WorkspaceContext, deps: () => CoreServ
           const recheck = await worktreeChanges(wt.path);
           if (!recheck.ok || recheck.tracked.length) {
             const reason = recheck.ok ? `${recheck.tracked.length} uncommitted change(s) in the worktree` : 'cannot read worktree status';
+            await cleanOutputsBeforeRefuse(actor, agent, wt.path);
             return refuse(reason, wt.id);
           }
         }
@@ -1043,6 +1053,7 @@ export function createWorkersService(ctx: WorkspaceContext, deps: () => CoreServ
             }
           }
           if (archived.length !== untracked.length) {
+            await cleanOutputsBeforeRefuse(actor, agent, wt.path);
             return refuse(`${untracked.length - archived.length} untracked file(s) could not be archived`, wt.id);
           }
         }
@@ -1097,7 +1108,7 @@ export function createWorkersService(ctx: WorkspaceContext, deps: () => CoreServ
      * provably landed; the worktree goes through the provider with `deleteBranch: false`, so the
      * branch and every commit stay in the project clone and a wrong judgement is recoverable.
      */
-    async reclaimFinishedHomes(actor: Actor, opts: { dryRun: boolean; now?: number; ignoreAge?: boolean }): Promise<ReclaimHomesResult> {
+    async reclaimFinishedHomes(actor: Actor, opts: { dryRun: boolean; now?: number; ignoreAge?: boolean; measureSizes?: boolean }): Promise<ReclaimHomesResult> {
       const windowDays = ctx.config.defaults.workerArchiveDays ?? 30;
       const ignoreAge = opts.ignoreAge === true;
       const result: ReclaimHomesResult = { dryRun: opts.dryRun, ignoreAge, windowDays, candidates: [], reclaimed: [], skipped: [], failed: [] };
@@ -1195,6 +1206,7 @@ export function createWorkersService(ctx: WorkspaceContext, deps: () => CoreServ
           }
         }
         candidate.branch = branch;
+        if (opts.measureSizes) candidate.bytes = await measureBytes(home);
         result.candidates.push(candidate);
         if (opts.dryRun) continue;
 
@@ -1234,6 +1246,31 @@ export function createWorkersService(ctx: WorkspaceContext, deps: () => CoreServ
         log.info({ workerId: agent.id, ticket: candidate.ticket, branch: candidate.branch, worktreeRemoved: candidate.hasWorktree }, 'worker home reclaimed');
       }
       return result;
+    },
+
+    cleanFinishedBuildOutputs: (actor: Actor, opts: { dryRun: boolean }): Promise<CleanBuildOutputsResult> =>
+      cleanFinishedWorkerOutputs(ctx, actor, opts),
+
+    async cleanDisk(actor: Actor, opts: { dryRun: boolean; ignoreAge?: boolean; includeClones?: boolean }): Promise<CleanDiskResult> {
+      const dryRun = opts.dryRun;
+      const ignoreAge = opts.ignoreAge === true;
+      const includeClones = opts.includeClones === true;
+      // Reap provably landed homes first so their outputs are not cleaned only to be deleted with the home.
+      const homes = await service.reclaimFinishedHomes(actor, { dryRun, ignoreAge, measureSizes: true });
+      const archives = await pruneWorkerArchives(ctx, actor, { dryRun });
+      const buildOutputs = await cleanFinishedWorkerOutputs(ctx, actor, { dryRun });
+      const clones = includeClones
+        ? await cleanProjectClones(ctx, actor, { dryRun })
+        : { enabled: false, dryRun, entries: [], skipped: [], bytes: 0 };
+      const homesBytes = (dryRun ? homes.candidates : homes.reclaimed).reduce((n, h) => n + (h.bytes ?? 0), 0);
+      const total = buildOutputs.bytes + archives.bytes + homesBytes + clones.bytes;
+      return {
+        dryRun, ignoreAge, includeClones,
+        windowDays: ctx.config.defaults.workerArchiveDays ?? 30,
+        archiveMaxCount: ctx.config.defaults.workerArchiveMaxCount ?? 50,
+        buildOutputs, archives, homes, clones,
+        bytes: { buildOutputs: buildOutputs.bytes, archives: archives.bytes, homes: homesBytes, clones: clones.bytes, total },
+      };
     },
 
     retainedCopies: () => retained.report(),

@@ -16,7 +16,8 @@ export function agentRoutes(deps: AppDeps): Hono<AppEnv> {
     const principal = c.get('principal') as unknown as { kind: string; claims?: ToolCtx['claims'] };
     if (principal.kind !== 'run' || !principal.claims) throw new OcError('unauthorized', 'agent endpoints require a run token');
     const ws = c.get('ws') as unknown as ToolCtx['ws'];
-    if (principal.claims.workspaceId !== ws.id) throw new OcError('forbidden', 'run token belongs to another workspace');
+    // VS-1141: compare to the runtime's internal id, not its slug (`ws.id`): the path may carry either.
+    if (principal.claims.workspaceId !== ws.ctx.workspaceId) throw new OcError('forbidden', 'run token belongs to another workspace');
     return { ws, claims: principal.claims, actor: c.get('actor') as unknown as ToolCtx['actor'], incidents: deps.incidents, workspaces: deps.workspaces };
   };
 

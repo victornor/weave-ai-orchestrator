@@ -552,6 +552,12 @@ export const WorkspaceDefaultsSchema = withKeyAlias(z.object({
   knowledgeNeverReadDays: z.number().int().min(1).default(90),
   workerArchiveDays: z.number().int().default(30),
   /**
+   * VS-1146: how many recent worker archive directories to keep regardless of age. `0` disables the
+   * count cap; entries containing a `work/` checkout or belonging to a non-finished agent are never
+   * pruned, whatever their position.
+   */
+  workerArchiveMaxCount: z.number().int().min(0).default(50),
+  /**
    * VS-955: how long a retained worker copy's ticket must have been terminal before the copy is marked
    * offerable for reclaim. It only orders and highlights the storage view; nothing is ever removed
    * because of it — a reclaim of unlanded work always needs captain's `discard_approval`.

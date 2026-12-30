@@ -20,4 +20,4 @@
 - [x] 4.1 Add tests for cleanup decisions: landed worktree removes ignored build outputs, unlanded copy keeps commits/modified/untracked files but loses ignored `node_modules`, dirty worktree is kept, tracked `bin/` survives, live worker is untouched.
 - [x] 4.2 Add archive-retention tests for age pruning, count-cap pruning, and protection of entries with `work/` or a non-finished agent.
 - [x] 4.3 Add service/route/CLI tests for the one-time command body and byte reporting, including `--dry-run` doing nothing and `--include-clones` being opt-in.
-- [ ] 4.4 Run `pnpm lint && pnpm typecheck`, the changed test files, then one full `pnpm test` in the foreground and report both suite blocks verbatim.
+- [x] 4.4 Run `pnpm lint && pnpm typecheck`, the changed test files, then one full `pnpm test` in the foreground and report both suite blocks verbatim.

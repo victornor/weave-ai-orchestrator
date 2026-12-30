@@ -246,7 +246,7 @@ describe('weave daemon status', () => {
     } });
     const out = await cli('daemon', 'status');
     expect(out).toMatch(/SUPERVISOR/);
-    const row = out.split('\n').find((l) => l.includes('v-services'))!;
+    const row = out.split('\n').find((l) => l.includes('v-services') && l.includes('V Services'))!;
     expect(row).toContain('idle_waiting_on_human');
     expect(row).toMatch(/1[23]s ago/);
     expect(row).toContain('20h ago');

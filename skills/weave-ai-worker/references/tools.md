@@ -9,7 +9,7 @@ The `weave` CLI mirrors every tool (`weave ticket get`, `weave ask`, `weave repo
 | Tool | Input | Returns |
 |---|---|---|
 | `weave_inbox` | — | the wakes bundled into this run: messages, ticket events, answered decisions, mentions, weaver steering |
-| `weave_ticket_get` | `id` | the ticket, including `status`, `kind`, `acceptance`, `openspecChangeName`, `documents`, `blockedBy` |
+| `weave_ticket_get` | `id, imageAttachmentId?` | the ticket, including `status`, `kind`, `acceptance`, `openspecChangeName`, `documents`, `blockedBy`, and all attachment metadata. MCP image blocks follow attachment order except IDs in `imageOmissions` (`budget`, `unavailable`, `not_selected`). To inspect one skipped image within the 32 MiB response budget, pass `{ id, imageAttachmentId: attachment.id }`. |
 | `weave_ticket_list` | `filter: {status?, kind?, assigneeRoleId?, projectId?, limit?, includeDescription?}` | lean tickets (id, identifier, status, kind, title, … — no `description`). Pass `includeDescription: true` or call `weave_ticket_get` for the body |
 | `weave_ticket_comments` | `id`, `after?` (cursor) | comments since the cursor, with `authorKind` and `sourceTrust` |
 | `weave_ticket_checkout` | `id` | ownership of the ticket for this run; `409` if held elsewhere |

@@ -2,6 +2,7 @@
  * Streamable HTTP MCP server at `/mcp/runs/:runId`, scoped by the run token's claims.
  * One short-lived server+transport per request (stateless JSON mode) so nothing leaks between runs.
  */
+import { ticketResponse } from './ticketImages.js';
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { decodeTime, isValid } from 'ulid';
@@ -108,6 +109,7 @@ function requestTrace(runId: string, wire?: Wire, version?: string) {
 }
 
 function toolResponse(name: string, result: ToolResult<unknown>) {
+  if (name === 'weave_ticket_get' && result.ok) return ticketResponse(result.data, result.mcpContent);
   const text = encodeMcpToolResult(name, result);
   const images = (result.ok && result.mcpContent) || [];
   return {

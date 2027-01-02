@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import * as core from '@weave-ai/core';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ASKABLE_DECISION_KINDS, DECISION_KINDS, OcError, ok } from '@weave-ai/shared';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -18,13 +19,17 @@ afterEach(async () => { await harness?.close(); harness = null; });
 
 const WORKER: RunTokenClaims = { workspaceId: 'ws1', runId: 'run_1', agentId: 'ag_1', agentKind: 'worker', projectId: 'proj1', ticketId: 'tk_1', roleId: 'role_1' };
 
-async function connect(claims: RunTokenClaims = WORKER): Promise<{ client: Client; h: Harness }> {
+async function connect(claims: RunTokenClaims = WORKER, measure?: (bytes: number) => void): Promise<{ client: Client; h: Harness }> {
   harness = makeHarness({ listener: 'loopback' });
   const app = createApp(harness.deps);
   const token = await signRunToken(runTokenSecret(harness.runtime.ctx.db), claims);
   const client = new Client({ name: 'test', version: '0.0.0' }, { capabilities: {} });
   const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1/mcp/runs/${claims.runId}`), {
-    fetch: (url, init) => app.fetch(new Request(url, init as RequestInit)) as Promise<Response>,
+    fetch: async (url, init) => {
+      const response = await app.fetch(new Request(url, init as RequestInit));
+      if (measure) measure((await response.clone().arrayBuffer()).byteLength);
+      return response;
+    },
     requestInit: { headers: { authorization: `Bearer ${token}` } },
   });
   await client.connect(transport);
@@ -156,8 +161,8 @@ describe('MCP endpoint', () => {
     await client.close();
   });
 
-  it('returns ticket image attachments as real MCP image blocks', async () => {
-    const { client, h } = await connect();
+  it.each(['worker', 'weaver'] as const)('returns small ticket images to a %s', async agentKind => {
+    const { client, h } = await connect({ ...WORKER, agentKind });
     const root = mkdtempSync(join(tmpdir(), 'ac-ticket-mcp-attachment-'));
     try {
       const bytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAAAAAAAAAAAAAAAAAAAAAAAAElFTkSuQmCC', 'base64');
@@ -178,6 +183,115 @@ describe('MCP endpoint', () => {
       expect(blocks.find((block) => block.type === 'image')).toEqual({ type: 'image', data: bytes.toString('base64'), mimeType: 'image/png' });
     } finally {
       rmSync(root, { recursive: true, force: true });
+      await client.close();
+    }
+  });
+
+  it.each(['worker', 'weaver'] as const)('bounds 35 screenshots and retrieves a skipped image for a %s', async agentKind => {
+    let wireBytes = 0;
+    const { client, h } = await connect({ ...WORKER, agentKind }, size => { wireBytes = size; });
+    const root = mkdtempSync(join(tmpdir(), 'ticket-images-'));
+    const reads = vi.spyOn(core, 'readAttachmentBytes');
+    try {
+      (h.runtime.ctx.paths as { attachments: string }).attachments = root;
+      const rows = Array.from({ length: 35 }, (_, i) => {
+        const bytes = Buffer.alloc(1_500_000, i);
+        const storageKey = i + '.png';
+        writeFileSync(join(root, storageKey), bytes);
+        return {
+          id: 'att_' + i, ticketId: 'tk_1', label: '圖 "capture" ' + i, mediaType: 'image/png',
+          byteSize: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'),
+          storageKey, createdAt: '2026-09-17T00:00:00.000Z',
+        };
+      });
+      // Even one copy of the old base64 payload exceeds the transport ceiling.
+      expect(rows.length * readFileSync(join(root, '0.png')).toString('base64').length).toBeGreaterThan(67_108_864);
+      h.impls.tickets!['attachments'] = () => rows;
+      const get = async (imageAttachmentId?: string) => {
+        const result = await client.callTool({ name: 'weave_ticket_get', arguments: { id: 'ACME-42', imageAttachmentId } });
+        expect(wireBytes).toBeGreaterThan(1_500_000);
+        expect(wireBytes).toBeLessThanOrEqual(32 * 1024 * 1024);
+        const [text, ...images] = result.content as Array<{ text: string; data: string }>;
+        const payload = JSON.parse(text!.text);
+        expect(payload).toEqual(result.structuredContent);
+        expect(payload).not.toHaveProperty('mcpContent');
+        expect(payload.data).toMatchObject({ ticket: { identifier: 'ACME-42' }, blockers: [], children: [], documents: [] });
+        expect(payload.data.attachments).toEqual(rows.map(row => ({ ...row, url: '/api/w/ws1/tickets/tk_1/attachments/' + row.id })));
+        return { images, omissions: payload.data.imageOmissions };
+      };
+      const first = await get();
+      expect(first.images).toHaveLength(16);
+      expect(first.omissions).toEqual(rows.slice(16).map(row => ({ attachmentId: row.id, reason: 'budget' })));
+      expect(reads.mock.calls.map(call => call[1])).toEqual(rows.slice(0, 16).map(row => row.storageKey));
+      reads.mockClear();
+      const last = await get('att_34');
+      expect(last.images).toHaveLength(1);
+      expect(Buffer.from(last.images[0]!.data, 'base64').equals(readFileSync(join(root, '34.png')))).toBe(true);
+      expect(last.omissions).toEqual(rows.slice(0, 34).map(row => ({ attachmentId: row.id, reason: 'not_selected' })));
+      expect(reads.mock.calls.map(call => call[1])).toEqual(['34.png']);
+    } finally {
+      reads.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+      await client.close();
+    }
+  });
+
+  it('keeps metadata for missing, stale and oversized files even on selected reads', async () => {
+    const { client, h } = await connect();
+    const root = mkdtempSync(join(tmpdir(), 'ticket-images-'));
+    try {
+      (h.runtime.ctx.paths as { attachments: string }).attachments = root;
+      writeFileSync(join(root, 'stale'), 'longer');
+      writeFileSync(join(root, 'good'), 'abc');
+      const rows = ['missing', 'stale', 'huge', 'good'].map(id => ({
+        id, ticketId: 'tk_1', storageKey: id, mediaType: 'image/png', byteSize: id === 'huge' ? 24 * 1024 * 1024 : 3,
+      }));
+      h.impls.tickets!['attachments'] = () => rows;
+      for (const imageAttachmentId of [undefined, 'missing', 'stale', 'huge']) {
+        const res = await client.callTool({ name: 'weave_ticket_get', arguments: { id: 'tk_1', imageAttachmentId } });
+        const blocks = res.content as Array<{ text: string; data: string }>;
+        const data = JSON.parse(blocks[0]!.text).data;
+        expect(data.attachments).toMatchObject(rows);
+        expect(blocks.slice(1).map(block => block.data)).toEqual(imageAttachmentId ? [] : ['YWJj']);
+        expect(data.imageOmissions).toEqual(rows.filter(row => imageAttachmentId || row.id !== 'good').map(({ id }) => ({
+          attachmentId: id, reason: imageAttachmentId && id !== imageAttachmentId ? 'not_selected' : id === 'huge' ? 'budget' : 'unavailable',
+        })));
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      await client.close();
+    }
+  });
+
+  it.each(['worker', 'weaver'] as const)('scopes image selection to the authorized ticket for a %s', async agentKind => {
+    const { client, h } = await connect({ ...WORKER, agentKind });
+    const reads = vi.spyOn(core, 'readAttachmentBytes');
+    try {
+      const other = makeHarness({ workspaceId: 'ws2' });
+      try {
+        other.impls.tickets!['attachments'] = () => [{ id: 'other_workspace', mediaType: 'image/png' }];
+        h.deps.workspaces.set('ws2', other.runtime);
+        const foreign = await client.callTool({ name: 'weave_ticket_get', arguments: { id: 'tk_1', imageAttachmentId: 'other_workspace' } });
+        expect(foreign.structuredContent).toMatchObject({ ok: false, error: { code: 'not_found' } });
+      } finally {
+        h.deps.workspaces.delete('ws2');
+        await other.close();
+      }
+      h.tickets.set('tk_2', { ...h.tickets.get('tk_1')!, id: 'tk_2', projectId: 'proj2' });
+      h.impls.tickets!['attachments'] = (id: string) => id === 'tk_2'
+        ? [{ id: 'other_ticket', mediaType: 'image/png' }]
+        : [{ id: 'document', mediaType: 'text/plain' }];
+      const error = async (id: string, imageAttachmentId: string) => {
+        const result = await client.callTool({ name: 'weave_ticket_get', arguments: { id, imageAttachmentId } });
+        return JSON.parse((result.content as Array<{ text: string }>)[0]!.text).error.code;
+      };
+      expect(await error('tk_1', 'other_ticket')).toBe('not_found');
+      expect(await error('tk_1', 'unknown')).toBe('not_found');
+      expect(await error('tk_1', 'document')).toBe('validation');
+      if (agentKind === 'worker') expect(await error('tk_2', 'other_ticket')).toBe('forbidden');
+      expect(reads).not.toHaveBeenCalled();
+    } finally {
+      reads.mockRestore();
       await client.close();
     }
   });

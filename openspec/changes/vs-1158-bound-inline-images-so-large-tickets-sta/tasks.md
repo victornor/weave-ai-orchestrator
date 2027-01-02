@@ -6,6 +6,6 @@
 
 ## 2. Verify and document
 
-- [ ] 2.1 For workers and weavers, test small and large MCP reads, measure the full serialized JSON-RPC result against 32 MiB, verify all metadata and decoded selected bytes, and assert skipped files are never loaded.
-- [ ] 2.2 Cover budget edges, missing files, stale sizes, a single oversized image, invalid and non-image IDs, cross-ticket and cross-workspace IDs and worker project isolation.
-- [ ] 2.3 Update tool help, docs/API.md and the worker tools reference with omission reasons and selection examples. Run relevant server and storage tests and lint.
+- [x] 2.1 For workers and weavers, test small and large MCP reads, measure the full serialized JSON-RPC result against 32 MiB, verify all metadata and decoded selected bytes, and assert skipped files are never loaded.
+- [x] 2.2 Cover budget edges, missing files, stale sizes, a single oversized image, invalid and non-image IDs, cross-ticket and cross-workspace IDs and worker project isolation.
+- [x] 2.3 Update tool help, docs/API.md and the worker tools reference with omission reasons and selection examples. Run relevant server and storage tests and lint.

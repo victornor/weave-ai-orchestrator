@@ -1,8 +1,8 @@
 ## 1. Bound ticket image reads
 
-- [ ] 1.1 Reproduce the old overflow in a temporary workspace with 35 synthetic screenshot payloads of 1,500,000 bytes each. Establish the encoded baseline above 67,108,864 bytes.
-- [ ] 1.2 Implement serialized size accounting, bounded file reads and per-ID omission reasons. Preserve ticket data, attachment order and small responses.
-- [ ] 1.3 Add imageAttachmentId selection after ticket authorization and validate membership and image type before file access.
+- [x] 1.1 Reproduce the old overflow in a temporary workspace with 35 synthetic screenshot payloads of 1,500,000 bytes each. Establish the encoded baseline above 67,108,864 bytes.
+- [x] 1.2 Implement serialized size accounting, bounded file reads and per-ID omission reasons. Preserve ticket data, attachment order and small responses.
+- [x] 1.3 Add imageAttachmentId selection after ticket authorization and validate membership and image type before file access.
 
 ## 2. Verify and document
 

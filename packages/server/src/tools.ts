@@ -3,6 +3,7 @@
  * and `POST /api/w/:ws/agent/tools/:tool` for the `weave` CLI. Every tool returns a `ToolResult`;
  * nothing throws to the client.
  */
+import { ticketImages } from './ticketImages.js';
 import { employeeFilesInput, sendEmployeeFiles } from './employeeFiles.js';
 import { employeeAccess, visiblePluginTools, proposeTicket, employee, saveDuty, employeeActivity, operations, employeeAsset, watchTicket } from '@weave-ai/core';
 import { DutySpec } from '@weave-ai/shared';
@@ -490,23 +491,17 @@ export const TOOLS: ToolDef[] = [
     },
   },
   {
-    name: 'weave_ticket_get', scope: 'all', input: z.object({ id: ticketId }),
-    description: 'Read one ticket with its blockers and children. Workers may only read tickets in their own project.',
+    name: 'weave_ticket_get', scope: 'all', input: z.object({ id: ticketId, imageAttachmentId: z.string().min(1).optional() }),
+    description: 'Read one ticket with blockers, children and all attachment metadata. Images fit within a 32 MiB response budget. Check imageOmissions for skipped IDs and reasons. Pass imageAttachmentId to inspect one image. Workers may only read tickets in their own project.',
     handler: (ctx, i) => {
       const ticket = readTicket(ctx, i.id);
       const attachments = (safe(() => svc(ctx).tickets.attachments(ticket.id)) ?? []).map((a) => ticketAttachmentView(ctx, a));
-      const images: McpImageBlock[] = [];
-      for (const attachment of attachments) {
-        if (isAttachmentImageType(attachment.mediaType)) {
-          try { images.push({ type: 'image', data: readAttachmentBytes(ctx.ws.ctx, attachment.storageKey).toString('base64'), mimeType: attachment.mediaType }); } catch { /* metadata remains useful */ }
-        }
-      }
       const result = {
         ticket, blockers: svc(ctx).tickets.blockers(ticket.id), children: svc(ctx).tickets.children(ticket.id),
         documents: svc(ctx).tickets.documents(ticket.id),
         attachments,
       };
-      return images.length ? withMcpContent(result, images) : result;
+      return ticketImages(ctx.ws.ctx, result, i.imageAttachmentId);
     },
   },
   {
